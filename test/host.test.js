@@ -45,6 +45,7 @@ function createTelegramFetch() {
     waiters: new Set(),
     nextMessageId: 500,
     rejectCommands: false,
+    rejectMarkdown: false,
   }
 
   async function fetchImpl(url, init = {}) {
@@ -94,6 +95,14 @@ function createTelegramFetch() {
     }
 
     if (method === 'sendMessage') {
+      if (payload.parse_mode && state.rejectMarkdown) {
+        state.rejectMarkdown = false
+        return jsonResponse(400, {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: can't parse entities: test failure",
+        })
+      }
       return jsonResponse(200, {
         ok: true,
         result: { message_id: state.nextMessageId++, date: Math.floor(Date.now() / 1000) },
@@ -384,7 +393,7 @@ test('host filters updates, persists local history, sends replies, and keeps the
   assert.equal(sent.data.state.messages.at(-1).text, 'reply from DSH')
   const sendCall = telegram.state.calls.find(call => call.method === 'sendMessage' && call.payload.text === 'reply from DSH')
   assert.deepEqual(sendCall.payload, {
-    chat_id: '42', text: 'reply from DSH', link_preview_options: { is_disabled: true },
+    chat_id: '42', text: 'reply from DSH', link_preview_options: { is_disabled: true }, parse_mode: 'MarkdownV2',
   })
   assert.equal(JSON.stringify(sent.data).includes(TOKEN), false)
 
@@ -395,6 +404,50 @@ test('host filters updates, persists local history, sends replies, and keeps the
   assert.equal(tooLong.status, 400)
   assert.equal(tooLong.data.code, 'message_too_long')
   assert.equal(telegram.state.calls.filter(call => call.method === 'sendMessage').length, 4)
+})
+
+test('host renders outbound MarkdownV2, keeps source history, and falls back to plain text', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-markdown-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  globalThis.fetch = telegram.fetchImpl
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } })
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(30)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(async () => {
+    const state = await readState(harness.routes)
+    return state.ready && state.status === 'connected'
+  }, 'plugin did not reach connected for Markdown test')
+
+  const source = '**bold** and [docs](https://example.com/a_(b))'
+  const sent = await callRoute(harness.routes, '/send', { body: { text: source } })
+  assert.equal(sent.status, 200)
+  assert.equal(sent.data.state.messages.at(-1).text, source)
+  const rich = telegram.state.calls.find(call => call.method === 'sendMessage' && call.payload.text.includes('*bold*'))
+  assert.equal(rich.payload.parse_mode, 'MarkdownV2')
+  assert.equal(rich.payload.text, '*bold* and [docs](https://example.com/a_(b\\))')
+
+  const fallbackSource = '**fallback** and `code`'
+  telegram.state.rejectMarkdown = true
+  const fallback = await callRoute(harness.routes, '/send', { body: { text: fallbackSource } })
+  assert.equal(fallback.status, 200)
+  assert.equal(fallback.data.state.messages.at(-1).text, fallbackSource)
+  assert.equal(fallback.data.state.stats.sent, 2)
+  const sends = telegram.state.calls.filter(call => call.method === 'sendMessage')
+  assert.ok(sends.some(call => call.payload.parse_mode === 'MarkdownV2' && call.payload.text.includes('*fallback*')))
+  assert.ok(sends.some(call => call.payload.text === fallbackSource && call.payload.parse_mode === undefined))
+  assert.ok(harness.logs.some(([level, message]) => level === 'warn' && message.includes('Markdown')))
+  assert.equal(JSON.stringify(fallback.data).includes(TOKEN), false)
 })
 
 test('saving a token validates first, stores it through credentials, and disconnected polling changes token', async t => {

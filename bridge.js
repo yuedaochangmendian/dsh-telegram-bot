@@ -739,7 +739,7 @@ export class TelegramBridge {
         const text = extractAssistantText(records)
         if (waited.reason === 'input-required') {
           const notice = '⚠️ 这个对话需要你先在 DSH 中处理确认或问题，机器人无法代你批准。处理后可在这里继续发消息。'
-          await this.#sendLongText(chat, text ? `${text}\n\n${notice}` : notice)
+        await this.#sendLongText(chat, text ? `${text}\n\n${notice}` : notice)
         } else if (text !== '') {
           await this.#sendLongText(chat, text)
         } else {
@@ -775,15 +775,15 @@ export class TelegramBridge {
 
   async #sendLongText(chat, text) {
     const { chunks, truncated } = splitMessageText(text, 3900, 4)
-    for (const chunk of chunks) await this.#safeSend(chat, chunk)
+    for (const chunk of chunks) await this.#safeSend(chat, chunk, undefined, { markdown: true })
     if (truncated) {
       await this.#safeSend(chat, '…（回复过长，已截断；请在 DSH 中查看完整内容。）')
     }
   }
 
-  async #safeSend(chat, text, extra = undefined) {
+  async #safeSend(chat, text, extra = undefined, options = undefined) {
     try {
-      await this.sendText(chat, text, extra)
+      await this.sendText(chat, text, extra, options)
       return true
     } catch (error) {
       this.log('warn', `向 Telegram 发送消息失败（${error?.code ?? error?.name ?? 'unknown'}）`)

@@ -14,6 +14,7 @@ import {
   TelegramAbortError,
   TelegramApiError,
   createTelegramApi,
+  formatTelegramMarkdown,
   isAllowedPrivateCallback,
   isAllowedPrivateMessage,
   makeOutgoingMessage,
@@ -569,14 +570,30 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function sendOutbound(chatId, rawText, extra = undefined) {
+  async function sendOutbound(chatId, rawText, extra = undefined, options = undefined) {
     if (!token || !tokenConfigured) throw new HttpError(409, '请先连接 Telegram Bot。', 'not_connected')
     const chat = String(chatId)
     if (!settings.allowedSet.has(chat)) throw new HttpError(403, '接收者不在 Telegram 白名单中。', 'no_recipient')
     if (typeof rawText !== 'string' || rawText.trim() === '') throw new HttpError(400, '消息内容无效。', 'message_empty')
     const text = rawText
     if (text.length > MAX_MESSAGE_LENGTH) throw new HttpError(400, `消息不能超过 ${MAX_MESSAGE_LENGTH} 个字符。`, 'message_too_long')
-    const sent = await (await telegramApi(token)).sendMessage(chat, text, undefined, extra ?? {})
+    const api = await telegramApi(token)
+    let sent
+    if (options?.markdown === true) {
+      const formatted = formatTelegramMarkdown(text)
+      try {
+        sent = await api.sendMessage(chat, formatted, undefined, {
+          ...(extra ?? {}),
+          parse_mode: 'MarkdownV2',
+        })
+      } catch (error) {
+        if (!(error instanceof TelegramApiError) || error.code !== 400) throw error
+        log('warn', 'Telegram 拒绝了 Markdown 格式，已改为纯文本重试。')
+        sent = await api.sendMessage(chat, text, undefined, extra ?? {})
+      }
+    } else {
+      sent = await api.sendMessage(chat, text, undefined, extra ?? {})
+    }
     messages.push(makeOutgoingMessage(sent, text))
     if (messages.length > MAX_MESSAGES) messages.splice(0, messages.length - MAX_MESSAGES)
     stats.sent += 1
@@ -593,7 +610,7 @@ export function apply(ctx, config = {}) {
     if (text === '') throw new HttpError(400, '请输入要发送的消息。', 'message_empty')
     if (text.length > MAX_MESSAGE_LENGTH) throw new HttpError(400, `消息不能超过 ${MAX_MESSAGE_LENGTH} 个字符。`, 'message_too_long')
     try {
-      await sendOutbound(settings.defaultChatId, text)
+      await sendOutbound(settings.defaultChatId, text, undefined, { markdown: true })
     } catch (error) {
       if (error instanceof TelegramApiError && error.fatal) {
         stopPolling()
@@ -624,7 +641,7 @@ export function apply(ctx, config = {}) {
   bridge = new TelegramBridge({
     ctx,
     allowedSet: settings.allowedSet,
-    sendText: (chatId, text, extra) => sendOutbound(chatId, text, extra),
+    sendText: (chatId, text, extra, options) => sendOutbound(chatId, text, extra, options),
     onChange: () => {
       touch()
       void queuePersist()

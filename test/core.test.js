@@ -6,6 +6,7 @@ import {
   createTelegramApi,
   extractAssistantText,
   formatDisplayText,
+  formatTelegramMarkdown,
   isAllowedPrivateCallback,
   isAllowedPrivateMessage,
   normalizeBot,
@@ -162,6 +163,45 @@ test('quick commands define a valid bilingual Telegram bot menu', () => {
     assert.notEqual(item.description, en[index].description)
   }
   assert.deepEqual(TELEGRAM_PRIVATE_CHAT_SCOPE, { type: 'all_private_chats' })
+})
+
+test('Markdown replies become Telegram MarkdownV2 with plain text safely escaped', () => {
+  assert.equal(
+    formatTelegramMarkdown('**粗体** 和 *斜体*，`code_1` 与 ~~删除~~。'),
+    '*粗体* 和 _斜体_，`code_1` 与 ~删除~。',
+  )
+  assert.equal(formatTelegramMarkdown('***both***'), '*_both_*')
+  assert.equal(formatTelegramMarkdown('**粗体 _斜体_**'), '*粗体 _斜体_*')
+  assert.equal(formatTelegramMarkdown('1. a-b (see [x])'), '1\\. a\\-b \\(see \\[x\\]\\)')
+  assert.equal(formatTelegramMarkdown('2 * 3 and _x and **open'), '2 \\* 3 and \\_x and \\*\\*open')
+  assert.equal(formatTelegramMarkdown('\\*literal\\*'), '\\*literal\\*')
+  assert.equal(formatTelegramMarkdown('C:\\Users\\me'), 'C:\\\\Users\\\\me')
+  assert.equal(formatTelegramMarkdown(''), '')
+  assert.equal(formatTelegramMarkdown(null), '')
+})
+
+test('MarkdownV2 conversion covers headings, lists, quotes, links, and code fences', () => {
+  assert.equal(
+    formatTelegramMarkdown('# 标题\n- **一**\n- 二\n> 引用'),
+    '*标题*\n• *一*\n• 二\n>引用',
+  )
+  assert.equal(formatTelegramMarkdown('# C#'), '*C\\#*')
+  assert.equal(
+    formatTelegramMarkdown('[**docs**](https://example.com/a_(b))'),
+    '[*docs*](https://example.com/a_(b\\))',
+  )
+  assert.equal(
+    formatTelegramMarkdown('see <https://example.com/a_b>'),
+    'see [https://example\\.com/a\\_b](https://example.com/a_b)',
+  )
+  assert.equal(
+    formatTelegramMarkdown('```js\nconst value = **x**; // `tick` and \\path\n```'),
+    '```js\nconst value = **x**; // \\`tick\\` and \\\\path\n```',
+  )
+  assert.equal(
+    formatTelegramMarkdown('```\nunclosed code\nstill literal'),
+    '```\nunclosed code\nstill literal\n```',
+  )
 })
 
 test('Bot API calls shape the polling and send payloads without exposing the token', async () => {

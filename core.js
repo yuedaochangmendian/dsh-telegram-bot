@@ -181,6 +181,264 @@ export function parseTelegramCommand(text) {
   return { name: match[1].toLowerCase(), rest: (match[2] ?? '').trim() }
 }
 
+const TELEGRAM_MARKDOWN_SPECIAL = new Set('\\_*[]()~`>#+-=|{}.!')
+const TELEGRAM_MARKDOWN_PUNCTUATION = new Set('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~')
+
+function escapeTelegramMarkdown(value) {
+  let output = ''
+  for (const character of value) {
+    output += TELEGRAM_MARKDOWN_SPECIAL.has(character) ? `\\${character}` : character
+  }
+  return output
+}
+
+function escapeTelegramCode(value) {
+  let output = ''
+  for (const character of value) {
+    output += character === '\\' || character === '`' ? `\\${character}` : character
+  }
+  return output
+}
+
+function escapeTelegramLinkUrl(value) {
+  let output = ''
+  for (const character of value) {
+    output += character === '\\' || character === ')' ? `\\${character}` : character
+  }
+  return output
+}
+
+function findTelegramCodeSpanEnd(text, from, runLength) {
+  let cursor = from
+  while ((cursor = text.indexOf('`', cursor)) !== -1) {
+    let length = 0
+    while (text[cursor + length] === '`') length += 1
+    if (length === runLength) return cursor
+    cursor += length
+  }
+  return -1
+}
+
+function canOpenTelegramDelimiter(text, index, marker, length) {
+  const following = text[index + length]
+  if (following === undefined || /\s/.test(following)) return false
+  if (marker === '_' && index > 0 && /[A-Za-z0-9]/.test(text[index - 1])) return false
+  return true
+}
+
+function canCloseTelegramDelimiter(text, index, marker, length) {
+  if (index <= 0 || /\s/.test(text[index - 1])) return false
+  const following = text[index + length]
+  if (marker === '_' && following !== undefined && /[A-Za-z0-9]/.test(following)) return false
+  return true
+}
+
+function findTelegramDelimiter(text, from, delimiter, marker) {
+  let cursor = from
+  while (cursor < text.length) {
+    if (text[cursor] === '\\') {
+      cursor += 2
+      continue
+    }
+    if (text[cursor] === '`') {
+      let runLength = 1
+      while (text[cursor + runLength] === '`') runLength += 1
+      const end = findTelegramCodeSpanEnd(text, cursor + runLength, runLength)
+      cursor = end === -1 ? cursor + runLength : end + runLength
+      continue
+    }
+    if (text.startsWith(delimiter, cursor) && canCloseTelegramDelimiter(text, cursor, marker, delimiter.length)) {
+      const single = delimiter.length === 1
+      const adjacent = text[cursor - 1] === marker || text[cursor + 1] === marker
+      if (!single || !adjacent) return cursor
+    }
+    cursor += 1
+  }
+  return -1
+}
+
+function parseTelegramLink(text, start) {
+  let cursor = start + 1
+  let bracketDepth = 0
+  for (; cursor < text.length; cursor += 1) {
+    if (text[cursor] === '\\') {
+      cursor += 1
+      continue
+    }
+    if (text[cursor] === '[') bracketDepth += 1
+    if (text[cursor] === ']') {
+      if (bracketDepth === 0) break
+      bracketDepth -= 1
+    }
+  }
+  if (text[cursor] !== ']' || text[cursor + 1] !== '(') return null
+  const label = text.slice(start + 1, cursor)
+  let destination = cursor + 2
+  let parenDepth = 1
+  for (; destination < text.length; destination += 1) {
+    if (text[destination] === '\\') {
+      destination += 1
+      continue
+    }
+    if (text[destination] === '(') parenDepth += 1
+    if (text[destination] === ')') {
+      parenDepth -= 1
+      if (parenDepth === 0) break
+    }
+  }
+  if (destination >= text.length || parenDepth !== 0) return null
+  const target = text.slice(cursor + 2, destination).trim()
+  let url = target.replace(/^<([^>]+)>$/, '$1')
+  url = url.replace(/\s+["'][^"']*["']\s*$/, '').trim()
+  if (url === '' || /\s/.test(url)) return null
+  return { label, url, end: destination + 1 }
+}
+
+function formatTelegramInline(text, depth = 0) {
+  if (depth > 16) return escapeTelegramMarkdown(text)
+  let output = ''
+  let cursor = 0
+  while (cursor < text.length) {
+    const character = text[cursor]
+    if (character === '\\' && cursor + 1 < text.length) {
+      const following = text[cursor + 1]
+      if (TELEGRAM_MARKDOWN_PUNCTUATION.has(following)) {
+        output += escapeTelegramMarkdown(following)
+        cursor += 2
+        continue
+      }
+    }
+    if (character === '`') {
+      let runLength = 1
+      while (text[cursor + runLength] === '`') runLength += 1
+      const end = findTelegramCodeSpanEnd(text, cursor + runLength, runLength)
+      if (end !== -1) {
+        output += `\`${escapeTelegramCode(text.slice(cursor + runLength, end))}\``
+        cursor = end + runLength
+        continue
+      }
+      output += escapeTelegramMarkdown('`'.repeat(runLength))
+      cursor += runLength
+      continue
+    }
+    if (character === '[') {
+      const link = parseTelegramLink(text, cursor)
+      if (link) {
+        output += `[${formatTelegramInline(link.label, depth + 1)}](${escapeTelegramLinkUrl(link.url)})`
+        cursor = link.end
+        continue
+      }
+    }
+    if (character === '<') {
+      const autolink = /^<((?:https?:\/\/|mailto:)[^<>\s]+)>/.exec(text.slice(cursor))
+      if (autolink) {
+        output += `[${escapeTelegramMarkdown(autolink[1])}](${escapeTelegramLinkUrl(autolink[1])})`
+        cursor += autolink[0].length
+        continue
+      }
+    }
+    if (character === '*' || character === '_') {
+      if (text.startsWith(character.repeat(3), cursor) && canOpenTelegramDelimiter(text, cursor, character, 3)) {
+        const delimiter = character.repeat(3)
+        const end = findTelegramDelimiter(text, cursor + 3, delimiter, character)
+        if (end !== -1) {
+          output += `*_${formatTelegramInline(text.slice(cursor + 3, end), depth + 1)}_*`
+          cursor = end + 3
+          continue
+        }
+        output += escapeTelegramMarkdown(delimiter)
+        cursor += 3
+        continue
+      }
+      if (text.startsWith(character.repeat(2), cursor)) {
+        const delimiter = character.repeat(2)
+        if (canOpenTelegramDelimiter(text, cursor, character, 2)) {
+          const end = findTelegramDelimiter(text, cursor + 2, delimiter, character)
+          if (end !== -1) {
+            output += `*${formatTelegramInline(text.slice(cursor + 2, end), depth + 1)}*`
+            cursor = end + 2
+            continue
+          }
+        }
+        output += escapeTelegramMarkdown(delimiter)
+        cursor += 2
+        continue
+      }
+      if (canOpenTelegramDelimiter(text, cursor, character, 1)) {
+        const end = findTelegramDelimiter(text, cursor + 1, character, character)
+        if (end !== -1) {
+          output += `_${formatTelegramInline(text.slice(cursor + 1, end), depth + 1)}_`
+          cursor = end + 1
+          continue
+        }
+      }
+    }
+    if (character === '~' && text[cursor + 1] === '~' && canOpenTelegramDelimiter(text, cursor, '~', 2)) {
+      const end = findTelegramDelimiter(text, cursor + 2, '~~', '~')
+      if (end !== -1) {
+        output += `~${formatTelegramInline(text.slice(cursor + 2, end), depth + 1)}~`
+        cursor = end + 2
+        continue
+      }
+    }
+    output += escapeTelegramMarkdown(character)
+    cursor += 1
+  }
+  return output
+}
+
+/**
+ * Convert the Markdown commonly found in DSH assistant replies into
+ * Telegram MarkdownV2. Unmatched markers and arbitrary punctuation are
+ * escaped so a plain reply can never be rejected by Telegram's parser.
+ */
+export function formatTelegramMarkdown(value) {
+  if (typeof value !== 'string' || value === '') return ''
+  const lines = value.replace(/\r\n?/g, '\n').split('\n')
+  const output = []
+  let cursor = 0
+  while (cursor < lines.length) {
+    const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(lines[cursor])
+    if (fence) {
+      const marker = fence[1][0]
+      const count = fence[1].length
+      const language = fence[2].trim().split(/\s+/)[0].replace(/[^A-Za-z0-9_+#.-]/g, '')
+      const content = []
+      cursor += 1
+      while (cursor < lines.length) {
+        const closing = new RegExp(`^\\s{0,3}${marker === '`' ? '`' : '~'}{${count},}\\s*$`)
+        if (closing.test(lines[cursor])) {
+          cursor += 1
+          break
+        }
+        content.push(lines[cursor])
+        cursor += 1
+      }
+      output.push(`\`\`\`${language}\n${escapeTelegramCode(content.join('\n'))}\n\`\`\``)
+      continue
+    }
+    const line = lines[cursor]
+    cursor += 1
+    const heading = /^\s{0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/.exec(line)
+    if (heading) {
+      output.push(`*${formatTelegramInline(heading[1])}*`)
+      continue
+    }
+    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line)
+    if (bullet) {
+      output.push(`${bullet[1]}• ${formatTelegramInline(bullet[2])}`)
+      continue
+    }
+    const quote = /^\s{0,3}>\s?(.*)$/.exec(line)
+    if (quote) {
+      output.push(`>${formatTelegramInline(quote[1])}`)
+      continue
+    }
+    output.push(formatTelegramInline(line))
+  }
+  return output.join('\n')
+}
+
 export function formatDisplayText(value, maxLength = 80, fallback = '') {
   const text = typeof value === 'string'
     ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()

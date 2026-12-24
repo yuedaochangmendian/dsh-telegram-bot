@@ -130,8 +130,8 @@ function makeHarness(dsh = new FakeDsh(), options = {}) {
   const bridge = new TelegramBridge({
     ctx: dsh,
     allowedSet: options.allowedSet ?? new Set(['42']),
-    sendText: async (chatId, text, extra) => {
-      sent.push({ chatId, text, extra })
+    sendText: async (chatId, text, extra, options) => {
+      sent.push({ chatId, text, extra, options })
     },
     onChange: () => { changes += 1 },
     log: () => {},
@@ -175,6 +175,8 @@ test('selecting a workspace and conversation from Telegram continues that DSH co
   await h.bridge.handleMessage('42', '继续完成登录测试')
   await waitFor(() => h.sent.some(message => message.text === '回复：继续完成登录测试'),
     'assistant answer was not relayed back to Telegram')
+  assert.deepEqual(h.sent.find(message => message.text === '回复：继续完成登录测试').options, { markdown: true })
+  assert.equal(h.sent[0].options, undefined)
   assert.equal(h.dsh.promptCalls.length, 1)
   assert.equal(h.dsh.promptCalls[0].sessionId, 's-b1')
   assert.equal(h.dsh.promptCalls[0].mode, 'queue')
