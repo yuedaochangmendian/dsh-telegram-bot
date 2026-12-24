@@ -17,7 +17,6 @@ import {
 const MAX_WORKSPACES_SHOWN = 15
 const MAX_SESSIONS_SHOWN = 20
 const WAIT_SLICE_MS = 30_000
-const MAX_WAIT_MS = 15 * 60 * 1000
 const PROGRESS_AFTER_MS = 60_000
 
 const HELP_TEXT = [
@@ -704,16 +703,11 @@ export class TelegramBridge {
     let progressSent = false
 
     while (!this.disposed && !this.signal.aborted) {
-      const elapsed = Date.now() - startedAt
-      if (elapsed >= MAX_WAIT_MS) {
-        await this.#safeSend(chat, '⏳ 任务仍在执行，已等待超过 15 分钟。稍后可用 /current 查看状态。')
-        return
-      }
       let waited
       try {
         waited = await this.ctx.sessionController.wait({
           sessionId,
-          timeoutMs: Math.min(WAIT_SLICE_MS, Math.max(1000, MAX_WAIT_MS - elapsed)),
+          timeoutMs: WAIT_SLICE_MS,
           afterSeq,
           maxMessages: 100,
         }, this.signal)

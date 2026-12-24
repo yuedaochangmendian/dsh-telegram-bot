@@ -8,8 +8,8 @@ function wait(ms) {
 }
 
 async function waitFor(predicate, message = 'condition was not reached', timeout = 2500) {
-  const until = Date.now() + timeout
-  while (Date.now() < until) {
+  const until = performance.now() + timeout
+  while (performance.now() < until) {
     if (await predicate()) return
     await wait(10)
   }
@@ -330,4 +330,35 @@ test('messages wait in a per-chat queue and input-required stops with a DSH noti
   await waitFor(() => h.sent.some(message => message.text.includes('需要你先在 DSH 中处理确认或问题') && message.chatId === '42'),
     'input-required notice missing')
   assert.equal(extractAssistantText([{ type: 'event', event: { type: 'assistant/message', seq: 1, data: { message: { content: [] } } } }]), '')
+})
+
+test('long-running prompt keeps waiting past the former 15-minute limit', async t => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const realNow = Date.now
+  let now = 1_000_000_000
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+
+  let waits = 0
+  const timeoutMsSeen = []
+  h.dsh.waitImpl = async request => {
+    waits += 1
+    timeoutMsSeen.push(request.timeoutMs)
+    now += 20 * 60 * 1000
+    if (waits <= 3) return { reason: 'timeout', state: { cursor: 1 }, output: { records: [] } }
+    return h.dsh.defaultWait(request)
+  }
+
+  await h.bridge.handleMessage('42', '耗时任务')
+  await waitFor(() => h.sent.some(message => message.text === '回复：耗时任务'), 'long-running reply missing')
+
+  assert.equal(waits, 4)
+  assert.deepEqual(timeoutMsSeen, [30_000, 30_000, 30_000, 30_000])
+  assert.equal(h.sent.some(message => message.text.includes('已等待超过 15 分钟')), false)
+  assert.equal(h.sent.filter(message =>
+    message.text.includes('任务仍在执行，完成后会继续在这里回复。')).length, 1)
+  assert.equal(h.bridge.snapshot('42').active, false)
 })
