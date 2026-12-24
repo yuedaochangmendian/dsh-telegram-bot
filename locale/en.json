@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Telegram bot",
+    "description": "Adds a Telegram entry to the left sidebar. Connect a Bot Token stored in the DSH credential store, reply through the Telegram Bot API, and use Telegram buttons or commands to pick a DSH workspace and conversation, then send messages that continue that Session's task and return its reply. It also registers a quick-command menu in private Telegram chats. The conversation is the main panel; connection, bot, and bridge details stay in a collapsed overview. Messages are polled on the Host; the Token is never shown again or placed in plugin configuration."
+  }
+}

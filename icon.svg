@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="tg_plane_top" x1="5" y1="10" x2="27" y2="21" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#58BCE7"/>
+      <stop offset="1" stop-color="#2A94C3"/>
+    </linearGradient>
+    <linearGradient id="tg_plane_bottom" x1="15" y1="14" x2="24" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2688B5"/>
+      <stop offset="1" stop-color="#12698F"/>
+    </linearGradient>
+  </defs>
+  <path d="M29.4 6.6 5.6 15.3c-1.1.4-1.2 1.9-.1 2.5l7.8 3.4L29.4 6.6Z" fill="url(#tg_plane_top)"/>
+  <path d="M13.3 21.2 15.4 27.8c.4 1.4 2.2 1.5 2.9.2L29.4 6.6 13.3 21.2Z" fill="url(#tg_plane_bottom)"/>
+  <path d="m13.3 21.2 10.7-9.8" stroke="#D7F2FE" stroke-width="1.1" stroke-linecap="round" opacity=".8"/>
+</svg>

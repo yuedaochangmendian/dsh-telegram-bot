@@ -1,0 +1,57 @@
+{
+  "name": "@local/dsh-telegram-bot",
+  "version": "1.4.0",
+  "description": "Adds a Telegram entry to the DSH left sidebar for allowlisted private-chat messaging through a Bot Token stored in the DSH credential store.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuedaochangmendian/dsh-telegram-bot.git"
+  },
+  "homepage": "https://github.com/yuedaochangmendian/dsh-telegram-bot#readme",
+  "bugs": {
+    "url": "https://github.com/yuedaochangmendian/dsh-telegram-bot/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "telegram",
+    "deepseek-harness"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "core.js",
+    "bridge.js",
+    "proxy.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "test"
+  ],
+  "engines": {
+    "dsh": "^0.4.0-alpha.1"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

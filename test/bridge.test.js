@@ -1,0 +1,333 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { extractAssistantText } from '../core.js'
+import { TelegramBridge } from '../bridge.js'
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function waitFor(predicate, message = 'condition was not reached', timeout = 2500) {
+  const until = Date.now() + timeout
+  while (Date.now() < until) {
+    if (await predicate()) return
+    await wait(10)
+  }
+  throw new Error(message)
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+class FakeDsh {
+  constructor() {
+    this.workspaces = [
+      { id: 'ws-a', title: 'Alpha', defaultEnvironmentId: 'env-a', sessionIds: ['s-a1', 's-a2'] },
+      { id: 'ws-b', title: 'Beta', defaultEnvironmentId: 'env-b', sessionIds: ['s-b1', 's-b2'] },
+    ]
+    this.environments = new Map([['env-a', 'E:\\alpha'], ['env-b', 'E:\\beta']])
+    this.archivedSessionIds = []
+    this.summaries = [
+      { sessionId: 's-a1', updatedAt: 300, running: false, blank: false, projections: { values: { title: '修复登录' } } },
+      { sessionId: 's-a2', updatedAt: 100, running: false, blank: false, projections: { values: { title: '写文档' } } },
+      { sessionId: 's-b1', updatedAt: 200, running: false, blank: false, projections: { values: { title: 'Beta 对话' } } },
+      { sessionId: 's-b2', updatedAt: 50, running: false, blank: false, projections: { values: { title: '旧对话' } } },
+      { sessionId: 's-sub', updatedAt: 999, running: false, blank: false, origin: 'subagent', projections: { values: { title: 'Subagent' } } },
+    ]
+    this.seqBySession = new Map(this.summaries.map((summary, index) => [summary.sessionId, 10 + index * 5]))
+    this.lastPromptText = new Map()
+    this.promptCalls = []
+    this.createCalls = []
+    this.renameCalls = []
+    this.waitCalls = 0
+    this.createCounter = 0
+    this.waitImpl = null
+    this.liveAgents = new Map()
+
+    this.agents = {
+      get: id => this.liveAgents.get(id),
+    }
+    this.workspaceRegistry = {
+      archivedSessionIds: this.archivedSessionIds,
+      environments: { mainDirectory: id => this.environments.get(id) },
+      list: () => this.workspaces,
+      get: id => this.workspaces.find(workspace => workspace.id === id),
+    }
+    this.sessionController = {
+      list: async () => ({ items: this.summaries }),
+      create: async request => {
+        this.createCalls.push(request)
+        const sessionId = `s-new-${++this.createCounter}`
+        const workspace = this.workspaces.find(item => item.id === request.workspaceId)
+        workspace.sessionIds.unshift(sessionId)
+        this.summaries.unshift({
+          sessionId, updatedAt: Date.now(), running: false, blank: true,
+          projections: { values: { title: '' } },
+        })
+        this.seqBySession.set(sessionId, 0)
+        return { sessionId }
+      },
+      rename: async request => {
+        this.renameCalls.push(request)
+        const summary = this.summaries.find(item => item.sessionId === request.sessionId)
+        summary.projections.values.title = request.title
+        return { title: request.title, seq: 1 }
+      },
+      resolveAgent: async sessionId => {
+        if (!this.summaries.some(item => item.sessionId === sessionId)) {
+          return { error: { code: 'session/not-found', message: 'missing session' } }
+        }
+        return { agent: { session: { seq: this.seqBySession.get(sessionId) ?? 0 } } }
+      },
+      prompt: async request => {
+        this.promptCalls.push(request)
+        const text = request.content.filter(part => part.type === 'text').map(part => part.text).join('\n')
+        this.lastPromptText.set(request.sessionId, text)
+        this.seqBySession.set(request.sessionId, (this.seqBySession.get(request.sessionId) ?? 0) + 1)
+        return { accepted: true }
+      },
+      wait: async request => {
+        this.waitCalls += 1
+        if (this.waitImpl) return this.waitImpl(request)
+        return this.defaultWait(request)
+      },
+      state: async request => ({
+        running: false,
+        cursor: this.seqBySession.get(request.sessionId) ?? 0,
+      }),
+    }
+  }
+
+  async defaultWait(request) {
+    const seq = (this.seqBySession.get(request.sessionId) ?? 0) + 1
+    this.seqBySession.set(request.sessionId, seq)
+    const text = `回复：${this.lastPromptText.get(request.sessionId) ?? ''}`
+    return {
+      reason: 'idle',
+      state: { cursor: seq },
+      output: {
+        records: [{
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq,
+            data: { message: { content: [{ type: 'text', text }] } },
+          },
+        }],
+      },
+    }
+  }
+}
+
+function makeHarness(dsh = new FakeDsh(), options = {}) {
+  const sent = []
+  let changes = 0
+  const controller = new AbortController()
+  const bridge = new TelegramBridge({
+    ctx: dsh,
+    allowedSet: options.allowedSet ?? new Set(['42']),
+    sendText: async (chatId, text, extra) => {
+      sent.push({ chatId, text, extra })
+    },
+    onChange: () => { changes += 1 },
+    log: () => {},
+    signal: controller.signal,
+    queueLimit: options.queueLimit ?? 12,
+  })
+  return { dsh, bridge, sent, changes: () => changes, controller }
+}
+
+test('selecting a workspace and conversation from Telegram continues that DSH conversation', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspaces')
+  assert.equal(h.sent.length, 1)
+  assert.match(h.sent[0].text, /选择工作区/)
+  assert.match(h.sent[0].text, /1\. Alpha · 2 个对话/)
+  assert.match(h.sent[0].text, /2\. Beta · 2 个对话/)
+  const workspaceKeyboard = h.sent[0].extra.reply_markup.inline_keyboard
+  assert.deepEqual(workspaceKeyboard[0][0], { text: '1. Alpha', callback_data: 'ws:ws-a' })
+  assert.deepEqual(workspaceKeyboard[1][0], { text: '2. Beta', callback_data: 'ws:ws-b' })
+
+  await h.bridge.handleCallback('42', 'ws:ws-b')
+  assert.match(h.sent.at(-1).text, /工作区「Beta」的对话/)
+  assert.match(h.sent.at(-1).text, /1\. Beta 对话/)
+  assert.match(h.sent.at(-1).text, /2\. 旧对话/)
+  const sessionKeyboard = h.sent.at(-1).extra.reply_markup.inline_keyboard
+  assert.deepEqual(sessionKeyboard[0][0].callback_data, 'ss:s-b1')
+  assert.equal(sessionKeyboard.at(-1)[0].callback_data, 'wslist')
+
+  await h.bridge.handleCallback('42', 'ss:s-b1')
+  assert.match(h.sent.at(-1).text, /已选择 DSH 对话/)
+  assert.match(h.sent.at(-1).text, /【Telegram 聊天】/)
+  assert.match(h.sent.at(-1).text, /聊天 ID：42/)
+  assert.match(h.sent.at(-1).text, /【DSH 对话】/)
+  assert.match(h.sent.at(-1).text, /工作区：Beta/)
+  assert.match(h.sent.at(-1).text, /Beta 对话/)
+  let view = h.bridge.snapshot('42')
+  assert.deepEqual(view.workspace, { id: 'ws-b', title: 'Beta', path: 'E:\\beta' })
+  assert.equal(view.session.id, 's-b1')
+  assert.equal(view.session.title, 'Beta 对话')
+
+  await h.bridge.handleMessage('42', '继续完成登录测试')
+  await waitFor(() => h.sent.some(message => message.text === '回复：继续完成登录测试'),
+    'assistant answer was not relayed back to Telegram')
+  assert.equal(h.dsh.promptCalls.length, 1)
+  assert.equal(h.dsh.promptCalls[0].sessionId, 's-b1')
+  assert.equal(h.dsh.promptCalls[0].mode, 'queue')
+  assert.deepEqual(h.dsh.promptCalls[0].content, [{ type: 'text', text: '继续完成登录测试' }])
+  assert.ok(h.sent.some(message => message.text.startsWith('⏳ 已交给「Beta 对话」')))
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+
+  const persisted = h.bridge.exportState()
+  assert.equal(persisted.workspaces['42'], 'ws-b')
+  assert.equal(persisted.bindings['42'], 's-b1')
+  const restored = makeHarness(new FakeDsh())
+  restored.bridge.importState(persisted)
+  view = restored.bridge.snapshot('42')
+  assert.equal(view.workspace.id, 'ws-b')
+  assert.equal(view.session.id, 's-b1')
+  assert.equal(view.session.title, 'Beta 对话')
+})
+
+test('numbered commands select workspaces, select sessions, create a title, and detach', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  assert.match(h.sent.at(-1).text, /已选择工作区：Alpha/)
+  assert.match(h.sent.at(-1).text, /1\. 修复登录/)
+  assert.match(h.sent.at(-1).text, /2\. 写文档/)
+  assert.doesNotMatch(h.sent.at(-1).text, /Subagent/)
+
+  await h.bridge.handleMessage('42', '/use 2')
+  assert.equal(h.bridge.snapshot('42').session.id, 's-a2')
+  assert.match(h.sent.at(-1).text, /已选择 DSH 对话/)
+  assert.match(h.sent.at(-1).text, /【Telegram 聊天】/)
+  assert.match(h.sent.at(-1).text, /【DSH 对话】/)
+  assert.match(h.sent.at(-1).text, /写文档/)
+
+  await h.bridge.handleMessage('42', '/current')
+  assert.match(h.sent.at(-1).text, /当前选择/)
+  assert.match(h.sent.at(-1).text, /【Telegram 聊天】/)
+  assert.match(h.sent.at(-1).text, /聊天 ID：42/)
+  assert.match(h.sent.at(-1).text, /你在这里发送的文字会进入下面选中的 DSH 对话/)
+  assert.match(h.sent.at(-1).text, /【DSH 对话】/)
+  assert.match(h.sent.at(-1).text, /工作区：Alpha/)
+  assert.match(h.sent.at(-1).text, /对话：写文档/)
+  assert.match(h.sent.at(-1).text, /状态：空闲/)
+
+  await h.bridge.handleMessage('42', '/new 新任务')
+  await waitFor(() => h.bridge.snapshot('42').session?.id === 's-new-1')
+  assert.deepEqual(h.dsh.createCalls[0], { workspaceId: 'ws-a' })
+  assert.deepEqual(h.dsh.renameCalls[0], { sessionId: 's-new-1', title: '新任务' })
+  assert.match(h.sent.at(-1).text, /工作区：Alpha/)
+  assert.match(h.sent.at(-1).text, /对话：新任务/)
+
+  await h.bridge.handleMessage('42', '/current')
+  assert.match(h.sent.at(-1).text, /对话：新任务/)
+
+  await h.bridge.handleMessage('42', '/detach')
+  assert.match(h.sent.at(-1).text, /已解除对话绑定/)
+  assert.equal(h.bridge.snapshot('42').session, null)
+  assert.equal(h.bridge.snapshot('42').workspace.id, 'ws-a')
+
+  await h.bridge.handleMessage('42', '/use 99')
+  assert.match(h.sent.at(-1).text, /当前工作区有 2 个可选对话/)
+  await h.bridge.handleMessage('42', '/whatever')
+  assert.match(h.sent.at(-1).text, /未知命令/)
+  await h.bridge.handleMessage('42', '/help')
+  assert.match(h.sent.at(-1).text, /\/workspaces/)
+  assert.match(h.sent.at(-1).text, /需要你在 DSH 中确认/)
+})
+
+test('long IDs use index callbacks that still select the intended workspace and conversation', async () => {
+  const dsh = new FakeDsh()
+  const longWorkspaceId = `w-${'x'.repeat(70)}`
+  const longSessionId = `s-${'y'.repeat(70)}`
+  dsh.workspaces = [
+    { id: longWorkspaceId, title: 'Long workspace', defaultEnvironmentId: 'env-a', sessionIds: [longSessionId] },
+  ]
+  dsh.sessionController.list = async () => ({
+    items: [{
+      sessionId: longSessionId, updatedAt: 10, running: false, blank: false,
+      projections: { values: { title: 'Long conversation' } },
+    }],
+  })
+  dsh.sessionController.resolveAgent = async sessionId => ({ agent: { session: { seq: 0 } } })
+  const h = makeHarness(dsh)
+
+  await h.bridge.handleMessage('42', '/workspaces')
+  assert.equal(h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data, 'ws#1')
+  await h.bridge.handleCallback('42', 'ws#1')
+  assert.equal(h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data, 'ss#1')
+  await h.bridge.handleCallback('42', 'ss#1')
+  assert.equal(h.bridge.snapshot('42').session.id, longSessionId)
+})
+
+test('plain text before a conversation is selected returns guidance instead of prompting', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '帮我继续任务')
+  assert.match(h.sent.at(-1).text, /还没有选择工作区/)
+  assert.equal(h.dsh.promptCalls.length, 0)
+
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '帮我继续任务')
+  assert.match(h.sent.at(-1).text, /当前还没有选择对话/)
+  assert.equal(h.dsh.promptCalls.length, 0)
+})
+
+test('messages wait in a per-chat queue and input-required stops with a DSH notice', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const firstWait = deferred()
+  let waitNumber = 0
+  let activeWaits = 0
+  let maxActiveWaits = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    activeWaits += 1
+    maxActiveWaits = Math.max(maxActiveWaits, activeWaits)
+    try {
+      if (waitNumber === 1) return await firstWait.promise
+      return await h.dsh.defaultWait(request)
+    } finally {
+      activeWaits -= 1
+    }
+  }
+
+  await h.bridge.handleMessage('42', '第一条任务')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  await h.bridge.handleMessage('42', '第二条任务')
+  let view = h.bridge.snapshot('42')
+  assert.equal(view.pending, 1)
+  assert.equal(view.active, true)
+  assert.equal(view.totalPending, 2)
+  assert.equal(h.dsh.promptCalls.length, 1)
+
+  firstWait.resolve({
+    reason: 'idle',
+    state: { cursor: 99 },
+    output: {
+      records: [{
+        type: 'event',
+        event: { type: 'assistant/message', seq: 99, data: { message: { content: [{ type: 'text', text: '第一条完成' }] } } },
+      }],
+    },
+  })
+  await waitFor(() => h.sent.some(message => message.text === '第一条完成'), 'first reply missing')
+  await waitFor(() => h.sent.some(message => message.text === '回复：第二条任务'), 'second reply missing')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+  assert.equal(h.dsh.promptCalls.length, 2)
+  assert.equal(maxActiveWaits, 1)
+  assert.equal(h.bridge.snapshot('42').pending, 0)
+
+  h.dsh.waitImpl = async () => ({ reason: 'input-required', state: { cursor: 100 }, output: { records: [] } })
+  await h.bridge.handleMessage('42', '需要确认的任务')
+  await waitFor(() => h.sent.some(message => message.text.includes('需要你先在 DSH 中处理确认或问题') && message.chatId === '42'),
+    'input-required notice missing')
+  assert.equal(extractAssistantText([{ type: 'event', event: { type: 'assistant/message', seq: 1, data: { message: { content: [] } } } }]), '')
+})

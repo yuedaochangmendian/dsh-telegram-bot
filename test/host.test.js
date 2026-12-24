@@ -1,0 +1,646 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { Readable } from 'node:stream'
+import test from 'node:test'
+import { apply } from '../index.js'
+import { quickCommands } from '../core.js'
+
+const RECORD_KEY = 'dsh-telegram-bot/bot'
+const TOKEN = '123456:test-token'
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function waitFor(predicate, message = 'condition was not reached', timeout = 3000) {
+  const deadline = Date.now() + timeout
+  let lastError
+  while (Date.now() < deadline) {
+    try {
+      const value = await predicate()
+      if (value) return value
+    } catch (error) {
+      lastError = error
+    }
+    await wait(10)
+  }
+  if (lastError) throw new Error(`${message}: ${lastError.message}`)
+  throw new Error(message)
+}
+
+function jsonResponse(status, payload) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  }
+}
+
+function createTelegramFetch() {
+  const state = {
+    calls: [],
+    queues: new Map(),
+    waiters: new Set(),
+    nextMessageId: 500,
+    rejectCommands: false,
+  }
+
+  async function fetchImpl(url, init = {}) {
+    const found = /\/bot([^/]+)\/(getMe|getUpdates|sendMessage|answerCallbackQuery|setMyCommands)$/.exec(url)
+    assert.ok(found, `unexpected Telegram URL: ${url}`)
+    const [, token, method] = found
+    const payload = JSON.parse(init.body || '{}')
+    const call = { token, method, payload, signal: init.signal }
+    state.calls.push(call)
+
+    if (method === 'getMe') {
+      if (token === 'bad-token') {
+        return jsonResponse(401, { ok: false, error_code: 401, description: 'Unauthorized' })
+      }
+      return jsonResponse(200, {
+        ok: true,
+        result: {
+          id: token === 'new-token' ? 2 : 1,
+          is_bot: true,
+          first_name: token === 'new-token' ? 'New Bot' : 'Test Bot',
+          username: token === 'new-token' ? 'new_bot' : 'test_bot',
+        },
+      })
+    }
+
+    if (method === 'getUpdates') {
+      const queue = state.queues.get(token)
+      if (queue?.length) return jsonResponse(200, { ok: true, result: queue.shift() })
+      return await new Promise((resolve, reject) => {
+        const waiter = {
+          token,
+          settle(updates) {
+            state.waiters.delete(waiter)
+            resolve(jsonResponse(200, { ok: true, result: updates }))
+          },
+        }
+        state.waiters.add(waiter)
+        const abort = () => {
+          state.waiters.delete(waiter)
+          const error = new Error('aborted')
+          error.name = 'AbortError'
+          reject(error)
+        }
+        if (init.signal?.aborted) abort()
+        else init.signal?.addEventListener('abort', abort, { once: true })
+      })
+    }
+
+    if (method === 'sendMessage') {
+      return jsonResponse(200, {
+        ok: true,
+        result: { message_id: state.nextMessageId++, date: Math.floor(Date.now() / 1000) },
+      })
+    }
+    if (method === 'answerCallbackQuery') return jsonResponse(200, { ok: true, result: true })
+    if (method === 'setMyCommands') {
+      if (state.rejectCommands) {
+        return jsonResponse(500, { ok: false, error_code: 500, description: 'Temporary menu registration failure' })
+      }
+      return jsonResponse(200, { ok: true, result: true })
+    }
+    throw new Error(`unsupported Telegram method: ${method}`)
+  }
+
+  state.deliver = (updates, token) => {
+    let delivered = false
+    for (const waiter of [...state.waiters]) {
+      if (token !== undefined && waiter.token !== token) continue
+      waiter.settle(updates)
+      delivered = true
+    }
+    return delivered
+  }
+  return { state, fetchImpl }
+}
+
+function createHostHarness(records = {}, dsh = {}) {
+  const routes = new Map()
+  const cleanups = []
+  const listeners = new Map()
+  const credentialRecords = new Map(Object.entries(records))
+  const logs = []
+
+  const emit = (event, ...args) => {
+    for (const listener of [...(listeners.get(event) || [])]) listener(...args)
+  }
+
+  const ctx = {
+    agents: dsh.agents ?? { get: () => undefined },
+    workspaceRegistry: dsh.workspaceRegistry ?? {
+      archivedSessionIds: [],
+      environments: { mainDirectory: () => undefined },
+      list: () => [],
+      get: () => undefined,
+    },
+    sessionController: dsh.sessionController ?? {
+      list: async () => ({ items: [] }),
+    },
+    logger: {
+      info: message => logs.push(['info', message]),
+      warn: message => logs.push(['warn', message]),
+      error: message => logs.push(['error', message]),
+    },
+    effect(fn) {
+      const dispose = fn()
+      cleanups.push(dispose)
+      return dispose
+    },
+    on(event, listener) {
+      const list = listeners.get(event) || []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {
+        const list = listeners.get(event) || []
+        const index = list.indexOf(listener)
+        if (index >= 0) list.splice(index, 1)
+      }
+    },
+    webServer: {
+      register(route) {
+        routes.set(route.path, route)
+        return () => { routes.delete(route.path) }
+      },
+    },
+    credentials: {
+      async readRecord(key) {
+        return credentialRecords.get(key)
+      },
+      async modifyRecord(key, mutate) {
+        const next = await mutate(credentialRecords.get(key))
+        if (next === undefined) return credentialRecords.get(key)
+        credentialRecords.set(key, next)
+        emit('credentials/record-updated', key)
+        return next
+      },
+      async deleteRecord(key) {
+        if (credentialRecords.has(key)) {
+          credentialRecords.delete(key)
+          emit('credentials/record-updated', key)
+        }
+      },
+    },
+  }
+
+  return {
+    ctx,
+    routes,
+    credentialRecords,
+    logs,
+    dispose() {
+      for (const cleanup of cleanups.reverse()) {
+        if (typeof cleanup === 'function') cleanup()
+      }
+      cleanups.length = 0
+    },
+  }
+}
+
+function makeResponse() {
+  return {
+    headersSent: false,
+    statusCode: null,
+    headers: {},
+    body: '',
+    ended: false,
+    writeHead(status, headers) {
+      this.statusCode = status
+      this.headers = headers
+      this.headersSent = true
+    },
+    end(payload = '') {
+      this.body = payload
+      this.ended = true
+    },
+  }
+}
+
+async function callRoute(routes, suffix, { method = 'POST', body, peer = { principal: { kind: 'owner' } } } = {}) {
+  const route = routes.get(`/plugins/dsh-telegram-bot${suffix}`)
+  assert.ok(route, `missing route ${suffix}`)
+  const req = body === undefined
+    ? { method }
+    : Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method })
+  const res = makeResponse()
+  await route.handler(req, res, peer)
+  assert.equal(res.ended, true)
+  return { status: res.statusCode, headers: res.headers, data: JSON.parse(res.body || '{}') }
+}
+
+async function readState(routes) {
+  return (await callRoute(routes, '/state', { method: 'GET' })).data
+}
+
+test('host routes require an authenticated owner and show a safe unconfigured state', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-unconfigured-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const harness = createHostHarness()
+  t.after(async () => {
+    harness.dispose()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(async () => {
+    const state = await readState(harness.routes)
+    return state.ready && state.status === 'not_configured'
+  }, 'plugin did not reach not_configured')
+
+  const state = await readState(harness.routes)
+  assert.equal(state.tokenConfigured, false)
+  assert.deepEqual(state.allowedUserIds, ['42'])
+  assert.equal(state.defaultChatId, '42')
+  assert.equal('token' in state, false)
+  assert.equal(JSON.stringify(state).includes(TOKEN), false)
+
+  const intruder = await callRoute(harness.routes, '/state', {
+    method: 'GET', peer: { principal: { kind: 'guest' } },
+  })
+  assert.equal(intruder.status, 403)
+  assert.equal(intruder.data.code, 'forbidden')
+
+  const noPeer = await callRoute(harness.routes, '/state', { method: 'GET', peer: null })
+  assert.equal(noPeer.status, 403)
+
+  const wrongMethod = await callRoute(harness.routes, '/state', { method: 'POST', body: {} })
+  assert.equal(wrongMethod.status, 405)
+  assert.equal(wrongMethod.headers.allow, 'GET')
+})
+
+test('host filters updates, persists local history, sends replies, and keeps the token private', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-host-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  telegram.state.queues.set(TOKEN, [[
+    {
+      update_id: 10,
+      message: {
+        message_id: 1, date: 1700000000,
+        from: { id: 42, is_bot: false, first_name: 'Owner', username: 'owner' },
+        chat: { id: 42, type: 'private' }, text: 'hello from Telegram',
+      },
+    },
+    {
+      update_id: 11,
+      message: {
+        message_id: 2, date: 1700000001,
+        from: { id: 99, is_bot: false, first_name: 'Intruder' },
+        chat: { id: 99, type: 'private' }, text: 'should not be stored',
+      },
+    },
+    {
+      update_id: 12,
+      message: {
+        message_id: 3, date: 1700000002,
+        from: { id: 42, is_bot: false, first_name: 'Owner' },
+        chat: { id: -100123, type: 'supergroup' }, text: 'group message must be ignored',
+      },
+    },
+    {
+      update_id: 13,
+      message: {
+        message_id: 4, date: 1700000003,
+        from: { id: 42, is_bot: false, first_name: 'Owner' },
+        chat: { id: 42, type: 'private' }, photo: [{}], caption: 'photo caption',
+      },
+    },
+    {
+      update_id: 14,
+      message: {
+        message_id: 5, date: 1700000004,
+        from: { id: 42, is_bot: false, first_name: 'Owner' },
+        chat: { id: 42, type: 'private' }, sticker: {},
+      },
+    },
+  ]])
+  globalThis.fetch = telegram.fetchImpl
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } })
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(30)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(async () => {
+    const state = await readState(harness.routes)
+    return state.status === 'connected' && state.stats.received === 3 && state.stats.sent === 3
+  }, 'host did not process the incoming update batch')
+
+  let state = await readState(harness.routes)
+  assert.equal(state.tokenConfigured, true)
+  assert.equal(state.bot.username, 'test_bot')
+  assert.equal(state.stats.received, 3)
+  assert.equal(state.stats.ignored, 2)
+  assert.equal(state.messages.length, 6)
+  assert.equal(state.messages[0].text, 'hello from Telegram')
+  assert.equal(state.messages[1].text, 'photo caption')
+  assert.equal(state.messages[2].kind, 'unsupported')
+  const guidance = state.messages.slice(3)
+  assert.equal(guidance.every(message => message.direction === 'out'), true)
+  assert.equal(guidance.filter(message => /还没有选择工作区/.test(message.text)).length, 2)
+  assert.equal(guidance.filter(message => /目前只支持文本消息/.test(message.text)).length, 1)
+  assert.equal(JSON.stringify(state).includes('should not be stored'), false)
+  assert.equal(JSON.stringify(state).includes('group message must be ignored'), false)
+  assert.equal(JSON.stringify(state).includes(TOKEN), false)
+
+  await waitFor(() => telegram.state.calls.filter(call => call.method === 'getUpdates').length >= 2,
+    'second getUpdates call was not made')
+  const updateCalls = telegram.state.calls.filter(call => call.method === 'getUpdates')
+  assert.equal(updateCalls[0].payload.offset, undefined)
+  assert.equal(updateCalls[1].payload.offset, 15)
+  assert.equal(updateCalls[0].payload.timeout, 5)
+  assert.deepEqual(updateCalls[0].payload.allowed_updates, ['message', 'callback_query'])
+
+  const statePath = path.join(home, 'telegram-bot', 'state.json')
+  await waitFor(async () => {
+    const raw = await readFile(statePath, 'utf8').catch(() => '')
+    return raw.includes('hello from Telegram')
+  }, 'persisted history was not written')
+  const persisted = await readFile(statePath, 'utf8')
+  assert.equal(persisted.includes(TOKEN), false)
+  assert.equal(persisted.includes('should not be stored'), false)
+
+  const sent = await callRoute(harness.routes, '/send', { body: { text: '  reply from DSH  ' } })
+  assert.equal(sent.status, 200)
+  assert.equal(sent.data.ok, true)
+  assert.equal(sent.data.state.stats.sent, 4)
+  assert.equal(sent.data.state.messages.at(-1).direction, 'out')
+  assert.equal(sent.data.state.messages.at(-1).text, 'reply from DSH')
+  const sendCall = telegram.state.calls.find(call => call.method === 'sendMessage' && call.payload.text === 'reply from DSH')
+  assert.deepEqual(sendCall.payload, {
+    chat_id: '42', text: 'reply from DSH', link_preview_options: { is_disabled: true },
+  })
+  assert.equal(JSON.stringify(sent.data).includes(TOKEN), false)
+
+  const empty = await callRoute(harness.routes, '/send', { body: { text: '   ' } })
+  assert.equal(empty.status, 400)
+  assert.equal(empty.data.code, 'message_empty')
+  const tooLong = await callRoute(harness.routes, '/send', { body: { text: 'x'.repeat(4097) } })
+  assert.equal(tooLong.status, 400)
+  assert.equal(tooLong.data.code, 'message_too_long')
+  assert.equal(telegram.state.calls.filter(call => call.method === 'sendMessage').length, 4)
+})
+
+test('saving a token validates first, stores it through credentials, and disconnected polling changes token', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-token-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  globalThis.fetch = telegram.fetchImpl
+  const harness = createHostHarness()
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(30)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(async () => (await readState(harness.routes)).ready)
+
+  const invalid = await callRoute(harness.routes, '/token', { body: { token: 'bad-token' } })
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.data.code, 'telegram_token_invalid')
+  assert.equal(harness.credentialRecords.has(RECORD_KEY), false)
+
+  const saved = await callRoute(harness.routes, '/token', { body: { token: TOKEN } })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.data.ok, true)
+  assert.equal(saved.data.state.status, 'connected')
+  assert.equal(saved.data.state.bot.username, 'test_bot')
+  assert.equal(harness.credentialRecords.get(RECORD_KEY).key, TOKEN)
+  assert.equal(JSON.stringify(saved.data).includes(TOKEN), false)
+  assert.equal(harness.logs.some(([, message]) => message.includes(TOKEN)), false)
+
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN),
+    'long poll for saved token did not start')
+  const savedCommandCalls = telegram.state.calls.filter(call =>
+    call.token === TOKEN && call.method === 'setMyCommands')
+  assert.equal(savedCommandCalls.length, 2)
+  assert.deepEqual(savedCommandCalls[0].payload, {
+    commands: quickCommands('zh'),
+    scope: { type: 'all_private_chats' },
+  })
+  assert.deepEqual(savedCommandCalls[1].payload, {
+    commands: quickCommands('en'),
+    scope: { type: 'all_private_chats' },
+    language_code: 'en',
+  })
+  const refreshed = await callRoute(harness.routes, '/refresh', { body: {} })
+  assert.equal(refreshed.status, 200)
+  assert.equal(refreshed.data.state.status, 'connected')
+
+  const replaced = await callRoute(harness.routes, '/token', { body: { token: 'new-token' } })
+  assert.equal(replaced.status, 200)
+  assert.equal(replaced.data.state.bot.username, 'new_bot')
+  assert.equal(harness.credentialRecords.get(RECORD_KEY).key, 'new-token')
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === 'new-token'),
+    'long poll for replacement token did not start')
+  assert.equal(telegram.state.calls.filter(call =>
+    call.token === 'new-token' && call.method === 'setMyCommands').length, 2)
+
+  const disconnected = await callRoute(harness.routes, '/disconnect', { body: {} })
+  assert.equal(disconnected.status, 200)
+  assert.equal(disconnected.data.state.status, 'not_configured')
+  assert.equal(disconnected.data.state.tokenConfigured, false)
+  assert.equal(harness.credentialRecords.has(RECORD_KEY), false)
+  assert.equal([...telegram.state.waiters].some(waiter => waiter.token === 'new-token'), false)
+  assert.equal(harness.routes.size, 5)
+})
+
+test('polling dispatches workspace buttons, binds a session, and relays a host prompt reply', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-bridge-host-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  globalThis.fetch = telegram.fetchImpl
+
+  const workspace = {
+    id: 'ws-a',
+    title: 'Alpha',
+    defaultEnvironmentId: 'env-a',
+    sessionIds: ['s-a'],
+  }
+  const summary = {
+    sessionId: 's-a',
+    updatedAt: 100,
+    running: false,
+    blank: false,
+    projections: { values: { title: 'Existing task' } },
+  }
+  const dshState = { prompts: [], seq: 10 }
+  const dshServices = {
+    agents: { get: () => undefined },
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      environments: { mainDirectory: () => 'E:\\alpha' },
+      list: () => [workspace],
+      get: id => id === workspace.id ? workspace : undefined,
+    },
+    sessionController: {
+      list: async () => ({ items: [summary] }),
+      create: async () => ({ sessionId: 's-new' }),
+      rename: async request => ({ title: request.title, seq: 1 }),
+      resolveAgent: async () => ({ agent: { session: { seq: dshState.seq } } }),
+      prompt: async request => {
+        dshState.prompts.push(request)
+        return { accepted: true }
+      },
+      wait: async () => {
+        dshState.seq += 2
+        return {
+          reason: 'idle',
+          state: { cursor: dshState.seq },
+          output: {
+            records: [{
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq: dshState.seq,
+                data: { message: { content: [{ type: 'text', text: 'Host bridge reply' }] } },
+              },
+            }],
+          },
+        }
+      },
+      state: async () => ({ running: false, cursor: dshState.seq }),
+    },
+  }
+  telegram.state.queues.set(TOKEN, [[{
+    update_id: 50,
+    message: {
+      message_id: 10, date: 1700000100,
+      from: { id: 42, is_bot: false, first_name: 'Owner' },
+      chat: { id: 42, type: 'private' }, text: '/workspaces',
+    },
+  }]])
+
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } }, dshServices)
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(50)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('选择工作区')), 'workspace list was not sent')
+  let listCall = [...telegram.state.calls].reverse().find(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('选择工作区'))
+  assert.equal(listCall.payload.reply_markup.inline_keyboard[0][0].callback_data, 'ws:ws-a')
+
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN))
+  assert.equal(telegram.state.deliver([{
+    update_id: 51,
+    callback_query: {
+      id: 'callback-workspace',
+      from: { id: 42, is_bot: false, first_name: 'Owner' },
+      message: { message_id: 20, chat: { id: 42, type: 'private' } },
+      data: 'ws:ws-a',
+    },
+  }], TOKEN), true)
+
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('工作区「Alpha」的对话')), 'session list was not sent')
+  assert.equal(telegram.state.calls.some(call => call.method === 'answerCallbackQuery'
+    && call.payload.callback_query_id === 'callback-workspace'), true)
+  listCall = [...telegram.state.calls].reverse().find(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('工作区「Alpha」的对话'))
+  assert.equal(listCall.payload.reply_markup.inline_keyboard[0][0].callback_data, 'ss:s-a')
+
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN))
+  assert.equal(telegram.state.deliver([{
+    update_id: 52,
+    callback_query: {
+      id: 'callback-session',
+      from: { id: 42, is_bot: false, first_name: 'Owner' },
+      message: { message_id: 21, chat: { id: 42, type: 'private' } },
+      data: 'ss:s-a',
+    },
+  }], TOKEN), true)
+
+  await waitFor(async () => (await readState(harness.routes)).bridge?.session?.id === 's-a',
+    'selected session was not visible in plugin state')
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('已选择 DSH 对话')), 'selection confirmation missing')
+  assert.equal(telegram.state.calls.some(call => call.method === 'answerCallbackQuery'
+    && call.payload.callback_query_id === 'callback-session'), true)
+
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN))
+  assert.equal(telegram.state.deliver([{
+    update_id: 53,
+    message: {
+      message_id: 11, date: 1700000200,
+      from: { id: 42, is_bot: false, first_name: 'Owner' },
+      chat: { id: 42, type: 'private' }, text: 'continue host task',
+    },
+  }], TOKEN), true)
+
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.text === 'Host bridge reply'), 'assistant reply was not sent')
+  assert.equal(telegram.state.calls.filter(call =>
+    call.token === TOKEN && call.method === 'setMyCommands').length, 2)
+  assert.equal(dshState.prompts.length, 1)
+  assert.equal(dshState.prompts[0].sessionId, 's-a')
+  assert.deepEqual(dshState.prompts[0].content, [{ type: 'text', text: 'continue host task' }])
+  await waitFor(async () => {
+    const raw = await readFile(path.join(home, 'telegram-bot', 'state.json'), 'utf8').catch(() => '')
+    return raw.includes('"s-a"')
+  }, 'bridge selection was not persisted')
+  const persisted = JSON.parse(await readFile(path.join(home, 'telegram-bot', 'state.json'), 'utf8'))
+  assert.equal(persisted.bridge.bindings['42'], 's-a')
+  assert.equal(JSON.stringify(persisted).includes(TOKEN), false)
+})
+
+test('quick command sync failure is logged without the token and polling still starts', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-command-failure-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  telegram.state.rejectCommands = true
+  globalThis.fetch = telegram.fetchImpl
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } })
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(40)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN),
+    'polling did not start after quick command sync failed')
+  const state = await readState(harness.routes)
+  assert.equal(state.ready, true)
+  assert.equal(state.status, 'connected')
+  assert.equal(state.tokenConfigured, true)
+  assert.equal(telegram.state.calls.filter(call => call.method === 'setMyCommands').length, 2)
+  assert.ok(harness.logs.some(([level, message]) => level === 'warn' && message.includes('快捷指令同步失败')))
+  assert.equal(harness.logs.some(([, message]) => String(message).includes(TOKEN)), false)
+})

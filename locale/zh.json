@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Telegram 机器人",
+    "description": "在左侧栏添加 Telegram 入口：用保存在 DSH 凭据库中的 Bot Token 连接机器人，通过 Telegram Bot API 查看和回复消息；还可在 Telegram 里用按钮或指令选择 DSH 工作区与对话，发送文字继续任务并收回执行结果，并在私聊客户端注册常用快捷指令菜单。页面以消息对话为主体，机器人、连接与桥接详情收在可折叠的概览中。消息由本机 Host 轮询获取，Token 不会在页面回显，也不会写入插件配置。"
+  }
+}

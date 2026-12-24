@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import vm from 'node:vm'
+
+const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+
+function createReact(snapshot) {
+  const Fragment = Symbol('Fragment')
+  let stateIndex = 0
+  const flatten = items => items.flatMap(item => Array.isArray(item) ? flatten(item) : [item])
+  return {
+    Fragment,
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: flatten(children) }
+    },
+    useState(initial) {
+      const index = stateIndex++
+      let value = typeof initial === 'function' ? initial() : initial
+      if (index === 0) value = snapshot
+      return [value, () => {}]
+    },
+    useCallback(callback) { return callback },
+    useRef(initial) { return { current: initial } },
+    useEffect() {},
+  }
+}
+
+function renderTelegram(snapshot) {
+  let registration
+  const storage = { getItem: () => null, setItem: () => {} }
+  const sandbox = {
+    window: {
+      localStorage: storage,
+      __ModuleLoader__: { load(definition) { registration = definition } },
+    },
+    requestAnimationFrame: callback => { callback(); return 1 },
+    console,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+
+  const plugin = registration.factory(name => {
+    if (name === 'react') return createReact(snapshot)
+    throw new Error(`unexpected client dependency: ${name}`)
+  })
+  let dictionaries
+  let main
+  plugin.apply({
+    effect(effect) { effect() },
+    locale: {
+      register(namespace, value) {
+        assert.equal(namespace, 'dsh-telegram-bot')
+        dictionaries = value
+        return () => {}
+      },
+    },
+    slots: {
+      inject(name, callback) { return callback() },
+      register(definition, component) {
+        if (definition.name === 'main') main = component
+        return () => {}
+      },
+    },
+  })
+  assert.equal(typeof main, 'function')
+  return main({ t: key => dictionaries.zh[key] })
+}
+
+function descendants(node, predicate, found = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return found
+  if (Array.isArray(node)) {
+    for (const child of node) descendants(child, predicate, found)
+    return found
+  }
+  if (node.type && typeof node.type !== 'symbol' && predicate(node)) found.push(node)
+  for (const child of node.children || []) descendants(child, predicate, found)
+  return found
+}
+
+function byClass(node, className) {
+  return descendants(node, element => String(element.props.className || '').split(/\s+/).includes(className))
+}
+
+function text(node) {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (!node || typeof node !== 'object') return ''
+  return (node.children || []).map(text).join(' ')
+}
+
+function connectedSnapshot(selected) {
+  const now = Date.now()
+  return {
+    ready: true,
+    status: 'connected',
+    tokenConfigured: true,
+    defaultChatId: '424242',
+    bot: { id: 7, firstName: 'Example Bot', username: 'example_bot' },
+    allowedUserIds: ['424242'],
+    messages: [
+      { id: 'm1', direction: 'in', text: 'Hello', at: now - 1000, author: 'Alice' },
+      { id: 'm2', direction: 'out', text: 'Reply', at: now },
+    ],
+    stats: { received: 1, sent: 1, ignored: 0 },
+    lastSyncAt: now,
+    updatedAt: now,
+    maxMessageLength: 4096,
+    bridge: {
+      workspace: selected ? { id: 'w1', title: 'Demo workspace', path: 'E:\\demo' } : null,
+      session: selected ? { id: 's1', title: 'Existing conversation', running: true } : null,
+      pending: [],
+      active: selected,
+      totalPending: selected ? 2 : 0,
+    },
+  }
+}
+
+test('connected client puts the chat first and keeps the overview closed by default', () => {
+  const tree = renderTelegram(connectedSnapshot(true))
+  const shell = byClass(tree, 'tg-shell')[0]
+  assert.ok(shell)
+  const children = shell.children.filter(child => child && typeof child === 'object')
+  assert.deepEqual(children.map(child => child.type), ['header', 'section', 'details'])
+  assert.equal(children[0].props.className, 'tg-header')
+  assert.match(children[1].props.className, /\btg-chat-card\b/)
+  assert.match(children[2].props.className, /\btg-overview\b/)
+  assert.equal(children[2].props.open, undefined)
+  assert.equal(byClass(children[0], 'tg-kicker').length, 0)
+  assert.equal(byClass(children[0], 'tg-subtitle').length, 0)
+  assert.equal(byClass(children[0], 'tg-handle').length, 1)
+
+  const strip = byClass(children[1], 'tg-context-strip')
+  assert.equal(strip.length, 1)
+  assert.match(text(strip[0]), /Telegram 聊天/)
+  assert.match(text(strip[0]), /DSH 对话/)
+  assert.match(text(strip[0]), /Existing conversation/)
+  assert.match(text(strip[0]), /Demo workspace/)
+  assert.match(text(strip[0]), /执行中/)
+
+  const overview = children[2]
+  assert.equal(byClass(overview, 'tg-bot-card').length, 1)
+  assert.equal(byClass(overview, 'tg-bridge-card').length, 1)
+  assert.equal(byClass(overview, 'tg-security').length, 1)
+  assert.equal(byClass(overview, 'tg-context-grid').length, 1)
+  assert.equal(byClass(overview, 'tg-input').length, 1)
+  assert.match(text(byClass(overview, 'tg-overview-label')[0]), /连接与概览/)
+
+  const styles = children[0] && tree.children.find(child => child.type === 'style')
+  assert.ok(styles)
+  assert.match(styles.children[0], /\.tg-chat-card\s*\{[^}]*flex:\s*1 1 0;/s)
+  assert.match(styles.children[0], /\.tg-messages\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/s)
+  assert.doesNotMatch(styles.children[0], /\.tg-messages\s*\{[^}]*max-height:/s)
+})
+
+test('unselected bridge shows a compact prompt without crowding the chat header', () => {
+  const tree = renderTelegram(connectedSnapshot(false))
+  const strip = byClass(tree, 'tg-context-strip')[0]
+  assert.ok(strip)
+  assert.match(text(strip), /未选择 DSH 对话/)
+  assert.equal(byClass(tree, 'tg-chat-card').length, 1)
+  assert.equal(byClass(tree, 'tg-overview').length, 1)
+  assert.equal(byClass(tree, 'tg-messages').length, 1)
+})
+
+test('opening the overview keeps the chat layout and reveals the out-of-flow details', () => {
+  const tree = renderTelegram(connectedSnapshot(true))
+  const styles = tree.children.find(child => child.type === 'style').children[0]
+  assert.match(styles, /\.tg-overview\s*\{[^}]*position:\s*relative;[^}]*overflow:\s*visible;/s)
+  assert.match(styles, /\.tg-overview-body\s*\{[^}]*position:\s*absolute;[^}]*top:\s*100%;/s)
+
+  const details = byClass(tree, 'tg-overview')[0]
+  assert.equal(details.props.className, 'tg-overview')
+  let revealed
+  details.props.onToggle({
+    currentTarget: {
+      open: true,
+      querySelector(selector) {
+        return {
+          scrollIntoView(options) {
+            revealed = { selector, options }
+          },
+        }
+      },
+    },
+  })
+  assert.equal(revealed.selector, '.tg-overview-body')
+  assert.equal(revealed.options.block, 'nearest')
+  assert.equal(revealed.options.inline, 'nearest')
+})
