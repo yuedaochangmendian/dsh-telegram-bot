@@ -53,6 +53,7 @@ const HELP_TEXT = [
   '',
   '在 Telegram 输入 / 或点聊天菜单按钮，可直接选择快捷指令。',
   '选定对话后，直接发送文字就会交给它继续任务，完成后回复会发回这里。',
+  '任务运行中再发消息会立即插队，在下一步处理，不用等整轮回复结束。',
   '也可以直接发送文件或图片作为附件；文件会下载并附加到所选 DSH 对话（单个不超过 20 MB）。',
   '助手通过 present 交付的文件，或回复中明确链接的本地文件，也会作为文档发送到这里。',
   '需要你在 DSH 中确认或回答的问题不会由机器人代为批准。',
@@ -196,7 +197,10 @@ export class TelegramBridge {
 
   dispose() {
     this.disposed = true
-    for (const queue of this.queues.values()) queue.items.length = 0
+    for (const queue of this.queues.values()) {
+      queue.items.length = 0
+      queue.admission?.resolve()
+    }
     this.queues.clear()
     this.recentByChat.clear()
     this.recentRequests.clear()
@@ -498,7 +502,7 @@ export class TelegramBridge {
         mediaKind: typeof file.mediaKind === 'string' ? file.mediaKind : 'document',
       }
     }
-    const enqueued = this.#enqueue(chat, item)
+    const enqueued = await this.#enqueue(chat, item)
     if (!enqueued) {
       await this.#safeSend(chat, `⚠️ 等待队列已满（最多 ${this.queueLimit} 条），请等当前任务完成后再发送。`)
     }
@@ -884,7 +888,7 @@ export class TelegramBridge {
       '【DSH 对话】',
       `工作区：${formatDisplayText(workspace.title, 80, workspace.id)}${workspacePath ? `（${formatDisplayText(workspacePath, 100)}）` : ''}`,
       `对话：${formatDisplayText(choice.title, 80, choice.id)}`,
-      choice.running ? '状态：执行中（新消息会排队）' : '状态：空闲',
+      choice.running ? '状态：执行中（新消息会立即插队）' : '状态：空闲',
       '',
       ...this.#recentConversationLines(await this.refreshRecent(chat)),
       '',
@@ -1007,27 +1011,65 @@ export class TelegramBridge {
     }
     const queue = this.queues.get(chat)
     const pending = (queue?.items.length ?? 0) + (queue?.running ? 1 : 0)
-    lines.push(`对话：${formatDisplayText(title, 80)}`, `状态：${running ? '执行中' : '空闲'}`)
+    lines.push(`对话：${formatDisplayText(title, 80)}`, `状态：${running ? '执行中（新消息会立即插队）' : '空闲'}`)
     if (pending > 0) lines.push(`队列：${pending} 条`)
     lines.push('', ...this.#recentConversationLines(await this.refreshRecent(chat, { force: true })))
-    lines.push('直接发送文字即可继续任务；/sessions 切换对话，/detach 解除绑定。')
+    lines.push('直接发送文字或文件即可继续任务；任务运行中再发会立即插队。')
+    lines.push('/sessions 切换对话，/detach 解除绑定。')
     return lines.join('\n')
   }
 
-  #enqueue(chat, item) {
-    let queue = this.queues.get(chat)
-    if (!queue) {
-      queue = { items: [], running: false }
-      this.queues.set(chat, queue)
+  async #enqueue(chat, item) {
+    for (;;) {
+      if (this.disposed) return true
+      let queue = this.queues.get(chat)
+      if (!queue) {
+        queue = {
+          items: [],
+          running: false,
+          activeSessionId: null,
+          finishing: false,
+          admitted: false,
+          admission: null,
+          steering: 0,
+          steerPromises: new Set(),
+        }
+        this.queues.set(chat, queue)
+      }
+      if (queue.running && queue.activeSessionId === item.sessionId && !queue.finishing) {
+        if (!queue.admitted && queue.admission) {
+          await queue.admission.promise
+          continue
+        }
+        if (queue.admitted) {
+          queue.steering += 1
+          const steerPromise = this.#steerPrompt(item)
+          queue.steerPromises.add(steerPromise)
+          this.onChange?.()
+          try {
+            await steerPromise
+          } catch (error) {
+            if (!this.disposed && !this.signal?.aborted) {
+              this.log('warn', `Telegram 插队处理失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+              await this.#safeSend(chat, `⚠️ 插队失败：${this.#friendlyError(error)}`)
+            }
+          } finally {
+            queue.steerPromises.delete(steerPromise)
+            queue.steering = Math.max(0, queue.steering - 1)
+            this.onChange?.()
+          }
+          return true
+        }
+      }
+      if (queue.items.length >= this.queueLimit) return false
+      queue.items.push(item)
+      this.onChange?.()
+      if (!queue.running) {
+        queue.running = true
+        void this.#drain(chat)
+      }
+      return true
     }
-    if (queue.items.length >= this.queueLimit) return false
-    queue.items.push(item)
-    this.onChange?.()
-    if (!queue.running) {
-      queue.running = true
-      void this.#drain(chat)
-    }
-    return true
   }
 
   #clearPending(chat) {
@@ -1045,17 +1087,36 @@ export class TelegramBridge {
       while (queue.items.length > 0 && !this.disposed) {
         const item = queue.items.shift()
         if (this.disposed) break
+        let resolveAdmission
+        const admissionPromise = new Promise(resolve => { resolveAdmission = resolve })
+        queue.admission = { promise: admissionPromise, resolve: resolveAdmission }
+        queue.admitted = false
+        queue.finishing = false
+        queue.activeSessionId = item.sessionId
         try {
           await this.#runPrompt(item)
         } catch (error) {
           if (this.disposed || this.signal.aborted) break
           this.log('warn', `Telegram 任务处理失败（${error?.code ?? error?.name ?? 'unknown'}）`)
           await this.#safeSend(chat, `⚠️ 处理失败：${this.#friendlyError(error)}`)
+        } finally {
+          queue.admitted = false
+          queue.activeSessionId = null
+          queue.finishing = false
+          const admission = queue.admission
+          queue.admission = null
+          admission?.resolve()
         }
         this.onChange?.()
       }
     } finally {
       queue.running = false
+      queue.activeSessionId = null
+      queue.finishing = false
+      queue.admitted = false
+      const admission = queue.admission
+      queue.admission = null
+      admission?.resolve()
       if (queue.items.length === 0) this.queues.delete(chat)
       this.onChange?.()
     }
@@ -1116,9 +1177,61 @@ export class TelegramBridge {
     }
   }
 
+  #acceptanceText(item, steered) {
+    const title = formatDisplayText(item.sessionTitle, 60, item.sessionId)
+    if (item.file) {
+      const name = formatDisplayText(item.file.fileName, 60, '文件')
+      return steered
+        ? `📎 已立即插队：文件「${name}」已交给「${title}」的当前任务，将在下一步处理。`
+        : `📎 已收到文件「${name}」，已交给「${title}」处理，完成后会在这里回复。`
+    }
+    return steered
+      ? `⏩ 已立即插队，交给「${title}」的当前任务，将在下一步处理。`
+      : `⏳ 已交给「${title}」处理，完成后会在这里回复。`
+  }
+
+  async #promptContent(agent, item) {
+    const promptContent = []
+    if (item.text !== '') promptContent.push({ type: 'text', text: item.text })
+    if (item.file) promptContent.push(await this.#stageIncomingFile(agent, item.file))
+    if (promptContent.length === 0) promptContent.push({ type: 'text', text: item.text })
+    return promptContent
+  }
+
+  async #steerPrompt(item) {
+    const chat = item.chatId
+    const { sessionId } = item
+    const bound = this.#resolveBinding(chat)
+    if (!bound || bound.sessionId !== sessionId) {
+      await this.#safeSend(chat, '对话已切换，这条消息没有插队。')
+      return
+    }
+    const resolved = await this.ctx.sessionController.resolveAgent(sessionId)
+    if (!resolved || 'error' in resolved) {
+      const error = new Error(resolved?.error?.message || '无法恢复所选对话。')
+      error.code = resolved?.error?.code
+      throw error
+    }
+    const promptContent = await this.#promptContent(resolved.agent, item)
+    const current = this.#resolveBinding(chat)
+    if (!current || current.sessionId !== sessionId) {
+      await this.#safeSend(chat, '对话已切换，这条消息没有插队。')
+      return
+    }
+    await this.ctx.sessionController.prompt({
+      requestId: randomUUID(),
+      sessionId,
+      mode: 'steer',
+      content: promptContent,
+    }, this.#requestSignal(20_000))
+    this.#invalidateRecent(chat)
+    await this.#safeSend(chat, this.#acceptanceText(item, true))
+  }
+
   async #runPrompt(item) {
     const chat = item.chatId
     const { sessionId } = item
+    const queue = this.queues.get(chat)
     const bound = this.#resolveBinding(chat)
     if (!bound || bound.sessionId !== sessionId) {
       await this.#safeSend(chat, '对话已切换，之前排队的消息没有发送。')
@@ -1134,21 +1247,21 @@ export class TelegramBridge {
     const beforeSeq = Number(resolved.agent?.session?.seq)
     const startSeq = Number.isFinite(beforeSeq) ? beforeSeq : 0
     const afterSeq = startSeq - 1
-    const promptContent = []
-    if (item.text !== '') promptContent.push({ type: 'text', text: item.text })
-    if (item.file) promptContent.push(await this.#stageIncomingFile(resolved.agent, item.file))
-    if (promptContent.length === 0) promptContent.push({ type: 'text', text: item.text })
+    const promptContent = await this.#promptContent(resolved.agent, item)
+    const steered = this.#isRunning(sessionId)
     await this.ctx.sessionController.prompt({
       requestId: randomUUID(),
       sessionId,
-      mode: 'queue',
+      mode: steered ? 'steer' : 'queue',
       content: promptContent,
     }, this.#requestSignal(20_000))
     this.#invalidateRecent(chat)
 
-    await this.#safeSend(chat, item.file
-      ? `📎 已收到文件「${formatDisplayText(item.file.fileName, 60, '文件')}」，已交给「${formatDisplayText(item.sessionTitle, 60, sessionId)}」处理，完成后会在这里回复。`
-      : `⏳ 已交给「${formatDisplayText(item.sessionTitle, 60, sessionId)}」处理，完成后会在这里回复。`)
+    await this.#safeSend(chat, this.#acceptanceText(item, steered))
+    if (queue?.admission) {
+      queue.admitted = true
+      queue.admission.resolve()
+    }
     const startedAt = Date.now()
     let progressSent = false
 
@@ -1168,6 +1281,12 @@ export class TelegramBridge {
 
       const records = Array.isArray(waited?.output?.records) ? waited.output.records : []
       if (waited?.reason === 'idle' || waited?.reason === 'input-required') {
+        if (queue && queue.steering > 0) {
+          const pendingSteers = [...queue.steerPromises]
+          if (pendingSteers.length > 0) await Promise.allSettled(pendingSteers)
+          else await new Promise(resolve => setTimeout(resolve, 50))
+          if (waited.reason === 'idle') continue
+        }
         if (waited.reason === 'idle' && records.length === 0 && Number(waited?.state?.cursor ?? -1) <= afterSeq) {
           let started = false
           for (let attempt = 0; attempt < 5 && !this.disposed && !this.signal.aborted; attempt++) {
@@ -1186,10 +1305,11 @@ export class TelegramBridge {
           }
           if (started) continue
         }
+        if (queue) queue.finishing = true
         const text = extractAssistantText(records)
         if (waited.reason === 'input-required') {
           const notice = '⚠️ 这个对话需要你先在 DSH 中处理确认或问题，机器人无法代你批准。处理后可在这里继续发消息。'
-        await this.#sendLongText(chat, text ? `${text}\n\n${notice}` : notice)
+          await this.#sendLongText(chat, text ? `${text}\n\n${notice}` : notice)
         } else if (text !== '') {
           await this.#sendLongText(chat, text)
         } else {

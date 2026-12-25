@@ -30,6 +30,12 @@ function eventRecord(type, seq, data) {
   return { type: 'event', event: { type, seq, time: seq * 1000, data } }
 }
 
+function assistantRecord(seq, text) {
+  return eventRecord('assistant/message', seq, {
+    message: { content: [{ type: 'text', text }] },
+  })
+}
+
 class FakeDsh {
   constructor() {
     this.workspaces = [
@@ -330,7 +336,7 @@ test('plain text before a conversation is selected returns guidance instead of p
   assert.equal(h.dsh.promptCalls.length, 0)
 })
 
-test('messages wait in a per-chat queue and input-required stops with a DSH notice', async () => {
+test('a message sent while a task is running steers immediately and input-required stops with a DSH notice', async () => {
   const h = makeHarness()
   await h.bridge.handleMessage('42', '/workspace 1')
   await h.bridge.handleMessage('42', '/use 1')
@@ -353,25 +359,28 @@ test('messages wait in a per-chat queue and input-required stops with a DSH noti
 
   await h.bridge.handleMessage('42', '第一条任务')
   await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
-  await h.bridge.handleMessage('42', '第二条任务')
+  await h.bridge.handleMessage('42', '改做另一件事')
+  assert.equal(h.dsh.promptCalls.length, 2)
+  assert.equal(h.dsh.promptCalls[1].mode, 'steer')
+  assert.deepEqual(h.dsh.promptCalls[1].content, [{ type: 'text', text: '改做另一件事' }])
+  assert.ok(h.sent.some(message => message.text.includes('已立即插队')))
   let view = h.bridge.snapshot('42')
-  assert.equal(view.pending, 1)
+  assert.equal(view.pending, 0)
   assert.equal(view.active, true)
-  assert.equal(view.totalPending, 2)
-  assert.equal(h.dsh.promptCalls.length, 1)
+  assert.equal(view.totalPending, 1)
 
   firstWait.resolve({
     reason: 'idle',
     state: { cursor: 99 },
     output: {
-      records: [{
-        type: 'event',
-        event: { type: 'assistant/message', seq: 99, data: { message: { content: [{ type: 'text', text: '第一条完成' }] } } },
-      }],
+      records: [
+        assistantRecord(98, '先完成了部分工作'),
+        assistantRecord(99, '插队后的最终答复'),
+      ],
     },
   })
-  await waitFor(() => h.sent.some(message => message.text === '第一条完成'), 'first reply missing')
-  await waitFor(() => h.sent.some(message => message.text === '回复：第二条任务'), 'second reply missing')
+  await waitFor(() => h.sent.some(message => message.text.includes('插队后的最终答复')), 'steered reply missing')
+  assert.ok(h.sent.some(message => message.text.includes('先完成了部分工作')))
   await waitFor(() => h.bridge.snapshot('42').active === false)
   assert.equal(h.dsh.promptCalls.length, 2)
   assert.equal(maxActiveWaits, 1)
@@ -382,6 +391,199 @@ test('messages wait in a per-chat queue and input-required stops with a DSH noti
   await waitFor(() => h.sent.some(message => message.text.includes('需要你先在 DSH 中处理确认或问题') && message.chatId === '42'),
     'input-required notice missing')
   assert.equal(extractAssistantText([{ type: 'event', event: { type: 'assistant/message', seq: 1, data: { message: { content: [] } } } }]), '')
+})
+
+test('a message for a newly selected conversation still waits behind the previous task', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const firstWait = deferred()
+  let waitNumber = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    return await h.dsh.defaultWait(request)
+  }
+
+  await h.bridge.handleMessage('42', '第一条任务')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '第二条任务')
+  let view = h.bridge.snapshot('42')
+  assert.equal(view.pending, 1)
+  assert.equal(view.active, true)
+  assert.equal(view.totalPending, 2)
+  assert.equal(h.dsh.promptCalls.length, 1)
+
+  firstWait.resolve({
+    reason: 'idle',
+    state: { cursor: 99 },
+    output: { records: [assistantRecord(99, '第一条完成')] },
+  })
+  await waitFor(() => h.sent.some(message => message.text === '第一条完成'), 'first reply missing')
+  await waitFor(() => h.dsh.promptCalls.length === 2, 'second prompt was not submitted')
+  assert.equal(h.dsh.promptCalls[1].sessionId, 's-a2')
+  assert.equal(h.dsh.promptCalls[1].mode, 'queue')
+  await waitFor(() => h.sent.some(message => message.text === '回复：第二条任务'), 'second reply missing')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+  assert.equal(h.bridge.snapshot('42').pending, 0)
+})
+
+test('a second message waits for the first prompt admission before steering in order', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const admissionGate = deferred()
+  const firstWait = deferred()
+  h.dsh.sessionController.prompt = async request => {
+    h.dsh.promptCalls.push(request)
+    if (h.dsh.promptCalls.length === 1) await admissionGate.promise
+    const text = request.content.filter(part => part.type === 'text').map(part => part.text).join('\n')
+    h.dsh.lastPromptText.set(request.sessionId, text)
+    h.dsh.seqBySession.set(request.sessionId, (h.dsh.seqBySession.get(request.sessionId) ?? 0) + 1)
+    return { accepted: true }
+  }
+  let waitNumber = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    return await h.dsh.defaultWait(request)
+  }
+
+  const firstSend = h.bridge.handleMessage('42', '第一条')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  const secondSend = h.bridge.handleMessage('42', '第二条')
+  await wait(30)
+  assert.equal(h.dsh.promptCalls.length, 1)
+  admissionGate.resolve()
+  await firstSend
+  await secondSend
+  await waitFor(() => h.dsh.promptCalls.length === 2, 'second message was not steered')
+  assert.deepEqual(h.dsh.promptCalls.map(call => call.mode), ['queue', 'steer'])
+  assert.deepEqual(h.dsh.promptCalls[1].content, [{ type: 'text', text: '第二条' }])
+
+  firstWait.resolve({
+    reason: 'idle',
+    state: { cursor: 99 },
+    output: { records: [assistantRecord(99, '两条都完成')] },
+  })
+  await waitFor(() => h.sent.some(message => message.text.includes('两条都完成')), 'final reply missing')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('a message sent to an already running DSH conversation is steered', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+  h.dsh.liveAgents.set('s-a1', { status: 'running' })
+
+  await h.bridge.handleMessage('42', '改变当前方向')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'steering prompt was not submitted')
+  assert.equal(h.dsh.promptCalls[0].mode, 'steer')
+  assert.ok(h.sent.some(message => message.text.includes('已立即插队')))
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('an in-flight file steer keeps the previous run waiting for the next step', async () => {
+  const downloadStarted = deferred()
+  const downloadGate = deferred()
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async () => {
+      downloadStarted.resolve()
+      return await downloadGate.promise
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const firstWait = deferred()
+  const secondWait = deferred()
+  let waitNumber = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    if (waitNumber === 2) return await secondWait.promise
+    return await h.dsh.defaultWait(request)
+  }
+
+  await h.bridge.handleMessage('42', '第一条任务')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  const sending = h.bridge.handleMessage('42', '', 'file', {
+    fileId: 'tg-steer-file',
+    fileName: '插队说明.txt',
+    fileSize: 5,
+    mimeType: 'text/plain',
+    mediaKind: 'document',
+  })
+  await downloadStarted.promise
+  firstWait.resolve({
+    reason: 'idle',
+    state: { cursor: 20 },
+    output: { records: [assistantRecord(20, '旧轮次先完成')] },
+  })
+  await wait(60)
+  assert.equal(h.sent.some(message => message.text === '旧轮次先完成'), false)
+  assert.equal(waitNumber, 1)
+  assert.equal(h.bridge.snapshot('42').active, true)
+
+  downloadGate.resolve(Buffer.from('steer file'))
+  await sending
+  await waitFor(() => h.dsh.promptCalls.length === 2, 'file steer was not admitted')
+  assert.equal(h.dsh.promptCalls[1].mode, 'steer')
+  assert.deepEqual(h.dsh.promptCalls[1].content, [{ type: 'file', receiptId: 'receipt-1' }])
+  assert.equal(h.dsh.uploads.length, 1)
+  assert.equal(h.dsh.uploads[0].request.name, '插队说明.txt')
+  assert.ok(h.sent.some(message => message.text.includes('已立即插队') && message.text.includes('插队说明.txt')))
+  await waitFor(() => waitNumber === 2, 'watcher did not resume waiting for the steered turn')
+  secondWait.resolve({
+    reason: 'idle',
+    state: { cursor: 30 },
+    output: { records: [assistantRecord(30, '插队后的最终答复')] },
+  })
+  await waitFor(() => h.sent.some(message => message.text === '插队后的最终答复'), 'final reply missing')
+  assert.equal(h.sent.some(message => message.text === '旧轮次先完成'), false)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('a failed file steer reports the error and lets the original reply finish', async () => {
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async () => {
+      throw Object.assign(new Error('无法下载 Telegram 文件，请稍后重试。'), { code: 'file_download_failed' })
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const firstWait = deferred()
+  let waitNumber = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    return await h.dsh.defaultWait(request)
+  }
+
+  await h.bridge.handleMessage('42', '第一条任务')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  await h.bridge.handleMessage('42', '', 'file', {
+    fileId: 'broken-steer',
+    fileName: '插队失败.txt',
+    fileSize: 4,
+    mimeType: 'text/plain',
+    mediaKind: 'document',
+  })
+  assert.ok(h.sent.some(message => message.text.includes('⚠️ 插队失败：无法下载 Telegram 文件')))
+  assert.equal(h.dsh.promptCalls.length, 1)
+  assert.equal(h.dsh.uploads.length, 0)
+
+  firstWait.resolve({
+    reason: 'idle',
+    state: { cursor: 99 },
+    output: { records: [assistantRecord(99, '原任务完成')] },
+  })
+  await waitFor(() => h.sent.some(message => message.text === '原任务完成'), 'original reply missing')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
 })
 
 test('long-running prompt keeps waiting past the former 15-minute limit', async t => {
