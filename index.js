@@ -635,16 +635,21 @@ export function apply(ctx, config = {}) {
     if (!token || !tokenConfigured) throw new HttpError(409, '请先连接 Telegram Bot。', 'not_connected')
     const chat = String(chatId)
     if (!settings.allowedSet.has(chat)) throw new HttpError(403, '接收者不在 Telegram 白名单中。', 'no_recipient')
-    if (!file || typeof file.filename !== 'string' || file.data === undefined || file.data === null) {
+    const hasData = file && file.data !== undefined && file.data !== null
+    const hasPath = file && typeof file.path === 'string' && file.path !== ''
+    if (!file || typeof file.filename !== 'string' || (!hasData && !hasPath)) {
       throw new HttpError(400, '文件内容无效。', 'file_empty')
     }
-    const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data)
-    if (data.length > MAX_TELEGRAM_DOCUMENT_BYTES) {
-      throw new HttpError(413, '文件超过 Telegram 的 50 MB 上限。', 'file_too_large')
+    let data = null
+    if (hasData) {
+      data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data)
+      if (data.length > MAX_TELEGRAM_DOCUMENT_BYTES) {
+        throw new HttpError(413, '文件超过 Telegram 的 50 MB 上限。', 'file_too_large')
+      }
     }
     const filename = file.filename.slice(0, 160)
     const api = await telegramApi(token)
-    const sent = await api.sendDocument(chat, { filename, data }, caption, signal)
+    const sent = await api.sendDocument(chat, hasData ? { filename, data } : { filename, path: file.path }, caption, signal)
     const record = caption ? `📎 ${filename}\n${caption}` : `📎 ${filename}`
     messages.push(makeOutgoingMessage(sent, record))
     if (messages.length > MAX_MESSAGES) messages.splice(0, messages.length - MAX_MESSAGES)

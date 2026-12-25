@@ -12,6 +12,8 @@ import https from 'node:https'
 import { isIP } from 'node:net'
 import tls from 'node:tls'
 
+const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
 function abortError() {
   const error = new Error('The operation was aborted')
   error.name = 'AbortError'
@@ -177,7 +179,37 @@ function upgradeToTls(socket, host, signal) {
   })
 }
 
-function requestThroughSocket({ socket, target, method, headers, body, signal }) {
+/**
+ * Collect one response body while enforcing an optional byte limit.
+ * Exported for transport-level tests; the limit is applied before concatenation.
+ */
+export function collectResponseBuffer(response, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    const limit = Number(maxBytes)
+    let total = 0
+    let failed = false
+    response.on('data', chunk => {
+      if (failed) return
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += part.length
+      if (Number.isFinite(limit) && limit > 0 && total > limit) {
+        failed = true
+        const error = new Error('代理响应超过大小上限。')
+        error.code = 'response_too_large'
+        response.destroy(error)
+        return
+      }
+      chunks.push(part)
+    })
+    response.on('end', () => {
+      if (!failed) resolve(Buffer.concat(chunks))
+    })
+    response.on('error', reject)
+  })
+}
+
+function requestThroughSocket({ socket, target, method, headers, body, signal, maxBytes }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       socket.destroy()
@@ -208,18 +240,19 @@ function requestThroughSocket({ socket, target, method, headers, body, signal })
       agent,
       ...(signal ? { signal } : {}),
     }, response => {
-      const chunks = []
-      response.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
-      response.on('end', () => {
-        const raw = Buffer.concat(chunks)
+      collectResponseBuffer(response, maxBytes).then(raw => {
         const contentType = response.headers['content-type']
+        const contentLength = response.headers['content-length']
         const status = response.statusCode ?? 0
         resolve({
           ok: status >= 200 && status < 300,
           status,
           headers: {
             get(name) {
-              return String(name).toLowerCase() === 'content-type' ? contentType ?? null : null
+              const key = String(name).toLowerCase()
+              if (key === 'content-type') return contentType ?? null
+              if (key === 'content-length') return contentLength ?? null
+              return null
             },
           },
           json: async () => {
@@ -231,8 +264,7 @@ function requestThroughSocket({ socket, target, method, headers, body, signal })
           },
           arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
         })
-      })
-      response.on('error', reject)
+      }, reject)
     })
     request.on('error', reject)
     if (payload) request.write(payload)
@@ -274,6 +306,7 @@ export function createProxyFetch(proxyUrl) {
         headers: init.headers || {},
         body: init.body,
         signal,
+        maxBytes: init.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
       })
     } catch (error) {
       tunnel?.destroy()

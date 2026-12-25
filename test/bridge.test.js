@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -64,7 +64,6 @@ class FakeDsh {
     this.recentImpl = null
     this.recentCalls = []
     this.uploads = []
-    this.uploadImpl = null
 
     this.agents = {
       get: id => this.liveAgents.get(id),
@@ -129,14 +128,21 @@ class FakeDsh {
       }),
     }
     this.fileUploads = {
-      upload: async (agent, request, signal) => {
-        this.uploads.push({ agent, request, signal })
-        if (this.uploadImpl) return this.uploadImpl(agent, request, signal)
+      uploadStream: async request => {
+        const chunks = []
+        for await (const chunk of request.data) chunks.push(Buffer.from(chunk))
+        const data = Buffer.concat(chunks)
+        this.uploads.push({
+          sessionId: request.sessionId,
+          request: { name: request.name },
+          signal: request.signal,
+          data,
+        })
         return {
           receiptId: `receipt-${this.uploads.length}`,
           file: {
             name: request?.name ?? 'file',
-            bytes: Buffer.from(request?.data ?? '', 'base64').length,
+            bytes: data.length,
           },
         }
       },
@@ -149,8 +155,9 @@ class FakeDsh {
     const text = `回复：${this.lastPromptText.get(request.sessionId) ?? ''}`
     return {
       reason: 'idle',
-      state: { cursor: seq },
+      state: { cursor: seq, running: false, pendingInput: [] },
       output: {
+        truncated: false,
         records: [{
           type: 'event',
           event: {
@@ -177,10 +184,13 @@ function makeHarness(dsh = new FakeDsh(), options = {}) {
       sent.push({ chatId, text, extra, options })
     },
     sendDocument: options.sendDocument ?? (async (chatId, file, caption, signal) => {
+      const content = file.data !== undefined
+        ? Buffer.from(file.data).toString('utf8')
+        : await readFile(file.path, 'utf8')
       documents.push({
         chatId,
         filename: file.filename,
-        content: Buffer.from(file.data).toString('utf8'),
+        content,
         caption,
         signal,
       })
@@ -300,7 +310,7 @@ test('numbered commands select workspaces, select sessions, create a title, and 
   assert.match(h.sent.at(-1).text, /需要你在 DSH 中确认/)
 })
 
-test('long IDs use index callbacks that still select the intended workspace and conversation', async () => {
+test('long IDs use stable hash callbacks that select the intended workspace and conversation', async () => {
   const dsh = new FakeDsh()
   const longWorkspaceId = `w-${'x'.repeat(70)}`
   const longSessionId = `s-${'y'.repeat(70)}`
@@ -317,11 +327,44 @@ test('long IDs use index callbacks that still select the intended workspace and 
   const h = makeHarness(dsh)
 
   await h.bridge.handleMessage('42', '/workspaces')
-  assert.equal(h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data, 'ws#1')
-  await h.bridge.handleCallback('42', 'ws#1')
-  assert.equal(h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data, 'ss#1')
-  await h.bridge.handleCallback('42', 'ss#1')
+  const workspaceButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
+  assert.match(workspaceButton, /^ws@[A-Za-z0-9_-]{16}$/)
+  await h.bridge.handleCallback('42', workspaceButton)
+  const sessionButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
+  assert.match(sessionButton, /^ss@[A-Za-z0-9_-]{16}$/)
+  await h.bridge.handleCallback('42', sessionButton)
   assert.equal(h.bridge.snapshot('42').session.id, longSessionId)
+  await h.bridge.handleCallback('42', 'ss#1')
+  assert.match(h.sent.at(-1).text, /按钮已过期/)
+})
+
+test('long ID hash callbacks stay bound to the same session after the list reorders', async () => {
+  const dsh = new FakeDsh()
+  const longWorkspaceId = `w-${'x'.repeat(70)}`
+  const firstId = `s-${'a'.repeat(70)}`
+  const secondId = `s-${'b'.repeat(70)}`
+  dsh.workspaces = [
+    { id: longWorkspaceId, title: 'Long workspace', defaultEnvironmentId: 'env-a', sessionIds: [firstId, secondId] },
+  ]
+  dsh.summaries = [
+    { sessionId: firstId, updatedAt: 200, running: false, blank: false, projections: { values: { title: 'First' } } },
+    { sessionId: secondId, updatedAt: 100, running: false, blank: false, projections: { values: { title: 'Second' } } },
+  ]
+  dsh.seqBySession = new Map([[firstId, 0], [secondId, 0]])
+  dsh.sessionController.list = async () => ({ items: dsh.summaries })
+  dsh.sessionController.resolveAgent = async () => ({ agent: { session: { seq: 0 } } })
+  const h = makeHarness(dsh)
+
+  await h.bridge.handleMessage('42', '/workspaces')
+  const workspaceButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
+  await h.bridge.handleCallback('42', workspaceButton)
+  const firstButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
+  assert.match(firstButton, /^ss@/)
+
+  dsh.summaries[0].updatedAt = 100
+  dsh.summaries[1].updatedAt = 300
+  await h.bridge.handleCallback('42', firstButton)
+  assert.equal(h.bridge.snapshot('42').session.id, firstId)
 })
 
 test('plain text before a conversation is selected returns guidance instead of prompting', async () => {
@@ -345,12 +388,24 @@ test('a message sent while a task is running steers immediately and input-requir
   let waitNumber = 0
   let activeWaits = 0
   let maxActiveWaits = 0
+  const finalResult = {
+    reason: 'idle',
+    state: { cursor: 99, running: false, pendingInput: [] },
+    output: {
+      truncated: false,
+      records: [
+        assistantRecord(98, '先完成了部分工作'),
+        assistantRecord(99, '插队后的最终答复'),
+      ],
+    },
+  }
   h.dsh.waitImpl = async request => {
     waitNumber += 1
     activeWaits += 1
     maxActiveWaits = Math.max(maxActiveWaits, activeWaits)
     try {
       if (waitNumber === 1) return await firstWait.promise
+      if (waitNumber === 2) return finalResult
       return await h.dsh.defaultWait(request)
     } finally {
       activeWaits -= 1
@@ -369,16 +424,7 @@ test('a message sent while a task is running steers immediately and input-requir
   assert.equal(view.active, true)
   assert.equal(view.totalPending, 1)
 
-  firstWait.resolve({
-    reason: 'idle',
-    state: { cursor: 99 },
-    output: {
-      records: [
-        assistantRecord(98, '先完成了部分工作'),
-        assistantRecord(99, '插队后的最终答复'),
-      ],
-    },
-  })
+  firstWait.resolve(finalResult)
   await waitFor(() => h.sent.some(message => message.text.includes('插队后的最终答复')), 'steered reply missing')
   assert.ok(h.sent.some(message => message.text.includes('先完成了部分工作')))
   await waitFor(() => h.bridge.snapshot('42').active === false)
@@ -437,6 +483,11 @@ test('a second message waits for the first prompt admission before steering in o
 
   const admissionGate = deferred()
   const firstWait = deferred()
+  const finalResult = {
+    reason: 'idle',
+    state: { cursor: 99, running: false, pendingInput: [] },
+    output: { truncated: false, records: [assistantRecord(99, '两条都完成')] },
+  }
   h.dsh.sessionController.prompt = async request => {
     h.dsh.promptCalls.push(request)
     if (h.dsh.promptCalls.length === 1) await admissionGate.promise
@@ -449,6 +500,7 @@ test('a second message waits for the first prompt admission before steering in o
   h.dsh.waitImpl = async request => {
     waitNumber += 1
     if (waitNumber === 1) return await firstWait.promise
+    if (waitNumber === 2) return finalResult
     return await h.dsh.defaultWait(request)
   }
 
@@ -464,11 +516,7 @@ test('a second message waits for the first prompt admission before steering in o
   assert.deepEqual(h.dsh.promptCalls.map(call => call.mode), ['queue', 'steer'])
   assert.deepEqual(h.dsh.promptCalls[1].content, [{ type: 'text', text: '第二条' }])
 
-  firstWait.resolve({
-    reason: 'idle',
-    state: { cursor: 99 },
-    output: { records: [assistantRecord(99, '两条都完成')] },
-  })
+  firstWait.resolve(finalResult)
   await waitFor(() => h.sent.some(message => message.text.includes('两条都完成')), 'final reply missing')
   await waitFor(() => h.bridge.snapshot('42').active === false)
 })
@@ -535,6 +583,8 @@ test('an in-flight file steer keeps the previous run waiting for the next step',
   assert.deepEqual(h.dsh.promptCalls[1].content, [{ type: 'file', receiptId: 'receipt-1' }])
   assert.equal(h.dsh.uploads.length, 1)
   assert.equal(h.dsh.uploads[0].request.name, '插队说明.txt')
+  assert.equal(h.dsh.uploads[0].sessionId, 's-a1')
+  assert.equal(h.dsh.uploads[0].data.toString('utf8'), 'steer file')
   assert.ok(h.sent.some(message => message.text.includes('已立即插队') && message.text.includes('插队说明.txt')))
   await waitFor(() => waitNumber === 2, 'watcher did not resume waiting for the steered turn')
   secondWait.resolve({
@@ -583,6 +633,177 @@ test('a failed file steer reports the error and lets the original reply finish',
     output: { records: [assistantRecord(99, '原任务完成')] },
   })
   await waitFor(() => h.sent.some(message => message.text === '原任务完成'), 'original reply missing')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('a steer accepted before an old idle wait resolves keeps the watcher alive', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const firstWait = deferred()
+  let waitNumber = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    if (waitNumber === 2) {
+      return {
+        reason: 'idle',
+        state: { cursor: 20, running: false, pendingInput: [] },
+        output: { truncated: false, records: [assistantRecord(20, '最终答复')] },
+      }
+    }
+    return await h.dsh.defaultWait(request)
+  }
+
+  await h.bridge.handleMessage('42', '第一条任务')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  await h.bridge.handleMessage('42', '插队任务')
+  await waitFor(() => h.dsh.promptCalls.length === 2, 'steer was not submitted')
+  firstWait.resolve({
+    reason: 'idle',
+    state: { cursor: 10, running: false, pendingInput: [] },
+    output: { truncated: false, records: [assistantRecord(10, '旧轮次部分')] },
+  })
+  await waitFor(() => h.sent.some(message => message.text.includes('最终答复')), 'steered reply missing')
+  assert.equal(waitNumber, 2)
+  assert.equal(h.sent.some(message => message.text.includes('旧轮次部分')), false)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('an accepted steer keeps waiting after input-required is resolved', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  const firstWait = deferred()
+  let waitNumber = 0
+  let stateCalls = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    return {
+      reason: 'idle',
+      state: { cursor: 20, running: false, pendingInput: [] },
+      output: { truncated: false, records: [assistantRecord(20, '审批后的结果')] },
+    }
+  }
+  h.dsh.sessionController.state = async () => {
+    stateCalls += 1
+    return {
+      running: true,
+      cursor: 11,
+      pendingInput: stateCalls === 1 ? ['approval'] : [],
+      queue: [],
+    }
+  }
+
+  await h.bridge.handleMessage('42', '第一条任务')
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'first prompt was not submitted')
+  await h.bridge.handleMessage('42', '插队任务')
+  await waitFor(() => h.dsh.promptCalls.length === 2, 'steer was not submitted')
+  firstWait.resolve({
+    reason: 'input-required',
+    state: { cursor: 11, running: true, pendingInput: ['approval'] },
+    output: { truncated: false, records: [] },
+  })
+  await waitFor(() => h.sent.some(message => message.text.includes('处理后会继续等待已插队消息的结果')),
+    'steer approval notice missing')
+  await waitFor(() => h.sent.some(message => message.text.includes('审批后的结果')),
+    'reply after approval missing')
+  assert.equal(waitNumber, 2)
+  assert.equal(stateCalls >= 2, true)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('an initial steer to an already running session also survives input-required', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+  h.dsh.liveAgents.set('s-a1', { status: 'running' })
+
+  const firstWait = deferred()
+  let waitNumber = 0
+  let stateCalls = 0
+  h.dsh.waitImpl = async request => {
+    waitNumber += 1
+    if (waitNumber === 1) return await firstWait.promise
+    return {
+      reason: 'idle',
+      state: { cursor: 20, running: false, pendingInput: [] },
+      output: { truncated: false, records: [assistantRecord(20, '初始插队完成')] },
+    }
+  }
+  h.dsh.sessionController.state = async () => {
+    stateCalls += 1
+    return {
+      running: true,
+      cursor: 11,
+      pendingInput: stateCalls === 1 ? ['approval'] : [],
+      queue: [],
+    }
+  }
+
+  await h.bridge.handleMessage('42', '立即调整')
+  await waitFor(() => waitNumber === 1, 'initial steer wait did not start')
+  assert.equal(h.dsh.promptCalls[0].mode, 'steer')
+  firstWait.resolve({
+    reason: 'input-required',
+    state: { cursor: 11, running: true, pendingInput: ['approval'] },
+    output: { truncated: false, records: [] },
+  })
+  await waitFor(() => h.sent.some(message => message.text.includes('处理后会继续等待已插队消息的结果')),
+    'steer approval notice missing')
+  await waitFor(() => h.sent.some(message => message.text.includes('初始插队完成')),
+    'reply after approval missing')
+  assert.equal(waitNumber, 2)
+  assert.equal(stateCalls >= 2, true)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('detaching during an initial file download does not prompt the old session', async () => {
+  const downloadStarted = deferred()
+  const downloadGate = deferred()
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async () => {
+      downloadStarted.resolve()
+      return await downloadGate.promise
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+
+  await h.bridge.handleMessage('42', '', 'file', {
+    fileId: 'tg-detached-file',
+    fileName: '切换前文件.txt',
+    fileSize: 4,
+    mimeType: 'text/plain',
+    mediaKind: 'document',
+  })
+  await downloadStarted.promise
+  await h.bridge.handleMessage('42', '/detach')
+  downloadGate.resolve(Buffer.from('detached file'))
+  await waitFor(() => h.sent.some(message => message.text.includes('对话已切换，之前排队的消息没有发送。')),
+    'binding-change notice missing')
+  assert.equal(h.dsh.promptCalls.length, 0)
+  assert.equal(h.dsh.uploads.length, 0)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('a truncated wait output is reported to Telegram', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+  h.dsh.waitImpl = async () => ({
+    reason: 'idle',
+    state: { cursor: 99, running: false, pendingInput: [] },
+    output: { truncated: true, records: [assistantRecord(99, '最后一条')] },
+  })
+
+  await h.bridge.handleMessage('42', '长任务')
+  await waitFor(() => h.sent.some(message => message.text.includes('本轮助手消息超过 100 条')),
+    'truncation notice missing')
+  assert.ok(h.sent.some(message => message.text === '最后一条'))
   await waitFor(() => h.bridge.snapshot('42').active === false)
 })
 
@@ -755,15 +976,20 @@ test('a failed recent read is reported and keeps the last readable exchange', as
   assert.match(fresh.sent.at(-1).text, /【最近对话】\n暂时无法读取最近对话。/)
 })
 
-test('completed prompt sends presented and linked local files once as documents', async t => {
+test('completed prompt sends presented and workspace-linked local files once as documents', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh telegram files '))
   t.after(() => rm(dir, { recursive: true, force: true }))
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'dsh telegram outside '))
+  t.after(() => rm(outsideDir, { recursive: true, force: true }))
   const reportPath = path.join(dir, '最终 报告.txt')
   const attachmentPath = path.join(dir, '附带 附件.txt')
+  const outsidePath = path.join(outsideDir, '外部 链接.txt')
   await writeFile(reportPath, '报告内容')
   await writeFile(attachmentPath, '附件内容')
+  await writeFile(outsidePath, '外部内容')
 
   const h = makeHarness()
+  h.dsh.environments.set('env-a', dir)
   h.dsh.recentRecords = [
     eventRecord('deliverables/presented', 16, {
       turn: 1,
@@ -777,6 +1003,7 @@ test('completed prompt sends presented and linked local files once as documents'
       '文件已准备好。',
       `[报告](<${reportPath}>)`,
       `[附件](<${attachmentPath}>)`,
+      `[外部](<${outsidePath}>)`,
       `重复 [报告](<${reportPath}>)`,
     ].join('\n')
     return {
@@ -804,6 +1031,7 @@ test('completed prompt sends presented and linked local files once as documents'
   assert.equal(h.documents.length, 2)
   assert.deepEqual(h.documents.map(document => document.filename), ['最终 报告.txt', '附带 附件.txt'])
   assert.deepEqual(h.documents.map(document => document.content), ['报告内容', '附件内容'])
+  assert.equal(h.documents.some(document => document.content === '外部内容'), false)
   assert.deepEqual(h.documents.map(document => document.caption), ['最终报告说明', ''])
   assert.equal(h.documents.every(document => document.chatId === '42'), true)
 })
@@ -873,8 +1101,8 @@ test('incoming file message downloads, stages, and prompts with caption and rece
   assert.ok(downloaded[0].signal)
   assert.equal(h.dsh.uploads.length, 1)
   assert.equal(h.dsh.uploads[0].request.name, '报告.txt')
-  assert.equal(Buffer.from(h.dsh.uploads[0].request.data, 'base64').toString('utf8'), '文件内容')
-  assert.ok(h.dsh.uploads[0].agent)
+  assert.equal(h.dsh.uploads[0].data.toString('utf8'), '文件内容')
+  assert.equal(h.dsh.uploads[0].sessionId, 's-a2')
   assert.deepEqual(h.dsh.promptCalls[0].content, [
     { type: 'text', text: '请分析这个文件' },
     { type: 'file', receiptId: 'receipt-1' },

@@ -6,6 +6,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { open, stat } from 'node:fs/promises';
 
 export const MAX_MESSAGE_LENGTH = 4096;
 export const MAX_TELEGRAM_DOCUMENT_BYTES = 50_000_000;
@@ -671,19 +672,18 @@ function localFileLinkTarget(rawTarget) {
     try {
       const url = new URL(target)
       if (url.protocol !== 'file:') return null
+      if (url.hostname && url.hostname.toLowerCase() !== 'localhost') return null
       target = decodeURIComponent(url.pathname)
       if (/^\/[A-Za-z]:\//.test(target)) target = target.slice(1)
-      else if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
-        target = `\\\\${url.hostname}${target.replace(/\//g, '\\')}`
-      }
     } catch {
       return null
     }
-  } else if (!/^(?:[A-Za-z]:[\\/]|\\\\|\/(?!\/))/.test(target)) {
+  } else if (!/^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(target)) {
     return null
   }
   target = target.replace(/#L\d+(?:-L\d+)?$/i, '')
   if (/^\/[A-Za-z]:[\\/]/.test(target)) target = target.slice(1)
+  if (/^[\\/]{2}/.test(target)) return null
   return target === '' ? null : target
 }
 
@@ -842,7 +842,7 @@ function telegramCaption(value) {
   return `${clipped}…`
 }
 
-function telegramDocumentForm(chatId, filename, data, caption) {
+function telegramDocumentEnvelope(chatId, filename, caption) {
   const boundary = `----dsh-telegram-${randomBytes(12).toString('hex')}`
   const chunks = []
   const add = value => {
@@ -856,12 +856,52 @@ function telegramDocumentForm(chatId, filename, data, caption) {
   field('chat_id', String(chatId))
   if (caption !== '') field('caption', caption)
   add(`--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`)
-  add(data)
-  add(`\r\n--${boundary}--\r\n`)
   return {
     contentType: `multipart/form-data; boundary=${boundary}`,
-    body: Buffer.concat(chunks),
+    prefix: Buffer.concat(chunks),
+    suffix: Buffer.from(`\r\n--${boundary}--\r\n`),
   }
+}
+
+function telegramDocumentForm(chatId, filename, data, caption) {
+  const { contentType, prefix, suffix } = telegramDocumentEnvelope(chatId, filename, caption)
+  return { contentType, body: Buffer.concat([prefix, data, suffix]) }
+}
+
+async function telegramDocumentFormFromPath(chatId, filename, filePath, caption) {
+  let info
+  try {
+    info = await stat(filePath)
+  } catch {
+    throw new TelegramApiError('文件内容无效。', { code: 0 })
+  }
+  if (!info.isFile()) throw new TelegramApiError('文件内容无效。', { code: 0 })
+  if (info.size > MAX_TELEGRAM_DOCUMENT_BYTES) {
+    throw new TelegramApiError('文件超过 Telegram 的 50 MB 上限，无法发送。', { code: 0 })
+  }
+  const { contentType, prefix, suffix } = telegramDocumentEnvelope(chatId, filename, caption)
+  const body = Buffer.allocUnsafe(prefix.length + info.size + suffix.length)
+  prefix.copy(body, 0)
+  let handle
+  try {
+    handle = await open(filePath, 'r')
+    let position = 0
+    let offset = prefix.length
+    let remaining = info.size
+    while (remaining > 0) {
+      const { bytesRead } = await handle.read(body, offset, Math.min(remaining, 1024 * 1024), position)
+      if (bytesRead <= 0) throw new Error('short read')
+      position += bytesRead
+      offset += bytesRead
+      remaining -= bytesRead
+    }
+  } catch {
+    throw new TelegramApiError('文件读取失败，请稍后重试。', { code: 0 })
+  } finally {
+    if (handle) await handle.close().catch(() => {})
+  }
+  suffix.copy(body, prefix.length + info.size)
+  return { contentType, body }
 }
 
 /**
@@ -959,7 +999,11 @@ export function createTelegramApi(token, options = {}) {
       try {
         const segments = filePath.replace(/\\/g, '/').split('/').filter(segment => segment !== '')
         const fileUrl = `${TELEGRAM_BOT_API}/file/bot${token}/${segments.map(encodeURIComponent).join('/')}`
-        const response = await fetchImpl(fileUrl, { method: 'GET', signal: controller.signal })
+        const response = await fetchImpl(fileUrl, {
+          method: 'GET',
+          signal: controller.signal,
+          maxBytes: MAX_TELEGRAM_DOWNLOAD_BYTES,
+        })
         if (!response.ok) {
           let data = null
           try {
@@ -988,6 +1032,9 @@ export function createTelegramApi(token, options = {}) {
       } catch (error) {
         if (error instanceof TelegramApiError) throw error
         if (signal?.aborted) throw new TelegramAbortError()
+        if (error?.code === 'response_too_large') {
+          throw new TelegramApiError('文件超过 Telegram 的 20 MB 下载上限，无法获取。', { code: 0 })
+        }
         if (timedOut) {
           throw new TelegramApiError('下载 Telegram 文件超时，请稍后重试。', { code: 0, network: true })
         }
@@ -997,19 +1044,26 @@ export function createTelegramApi(token, options = {}) {
         signal?.removeEventListener('abort', forwardAbort)
       }
     },
-    sendDocument(chatId, file, caption = '', signal = undefined) {
-      if (!file || typeof file.filename !== 'string' || file.data === undefined || file.data === null) {
+    async sendDocument(chatId, file, caption = '', signal = undefined) {
+      const hasData = file && file.data !== undefined && file.data !== null
+      const hasPath = file && typeof file.path === 'string' && file.path !== ''
+      if (!file || typeof file.filename !== 'string' || (!hasData && !hasPath)) {
         throw new TelegramApiError('文件内容无效。', { code: 0 })
-      }
-      const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data)
-      if (data.length > MAX_TELEGRAM_DOCUMENT_BYTES) {
-        throw new TelegramApiError('文件超过 Telegram 的 50 MB 上限，无法发送。', { code: 0 })
       }
       const filename = cleanText(
         file.filename.replace(/[\r\n"\\/]+/g, '_').trim() || 'file',
         160,
       )
-      const multipart = telegramDocumentForm(chatId, filename, data, telegramCaption(caption))
+      let multipart
+      if (hasData) {
+        const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data)
+        if (data.length > MAX_TELEGRAM_DOCUMENT_BYTES) {
+          throw new TelegramApiError('文件超过 Telegram 的 50 MB 上限，无法发送。', { code: 0 })
+        }
+        multipart = telegramDocumentForm(chatId, filename, data, telegramCaption(caption))
+      } else {
+        multipart = await telegramDocumentFormFromPath(chatId, filename, file.path, telegramCaption(caption))
+      }
       return call('sendDocument', null, signal, 180000, multipart)
     },
     answerCallbackQuery(callbackQueryId, signal, text) {

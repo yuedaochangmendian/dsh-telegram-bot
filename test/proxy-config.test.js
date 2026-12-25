@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { createProxyFetch, environmentProxyUrl } from '../proxy.js'
+import { collectResponseBuffer, createProxyFetch, environmentProxyUrl } from '../proxy.js'
 
 test('proxy environment resolution prefers HTTPS and ignores unsupported SOCKS URLs', () => {
   assert.equal(
@@ -16,4 +17,19 @@ test('proxy environment resolution prefers HTTPS and ignores unsupported SOCKS U
 test('proxy transport rejects invalid configuration without exposing credentials', () => {
   assert.throws(() => createProxyFetch('socks5://127.0.0.1:1080'), /http:\/\/ 或 https:\/\//)
   assert.throws(() => createProxyFetch('not-a-url'), /不是有效/)
+})
+
+test('proxy response collector enforces its byte limit before concatenating', async () => {
+  const within = new PassThrough()
+  const collected = collectResponseBuffer(within, 4)
+  within.write(Buffer.from('ab'))
+  within.write(Buffer.from('cd'))
+  within.end()
+  assert.equal((await collected).toString('utf8'), 'abcd')
+
+  const tooLarge = new PassThrough()
+  const rejected = collectResponseBuffer(tooLarge, 4)
+  tooLarge.write(Buffer.from('abcde'))
+  tooLarge.end()
+  await assert.rejects(rejected, error => error?.code === 'response_too_large')
 })

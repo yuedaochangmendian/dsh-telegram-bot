@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import {
   MAX_TELEGRAM_DOWNLOAD_BYTES,
@@ -249,6 +252,20 @@ test('assistant file links select local targets and skip code examples', () => {
     'C:\\out\\auto.txt',
   ])
   assert.deepEqual(extractAssistantFileLinks(null), [])
+})
+
+test('assistant file links reject UNC, device, and remote file URLs', () => {
+  const message = text => ({
+    type: 'event',
+    event: { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'text', text }] } } },
+  })
+  const text = [
+    '[unc](<' + '\\\\attacker\\share\\x' + '>)',
+    '[remote](file://attacker/share/x)',
+    '[device](<' + '\\\\?\\C:\\secret.txt' + '>)',
+    '[local](file:///tmp/notes.md)',
+  ].join('\n')
+  assert.deepEqual(extractAssistantFileLinks([message(text)]), ['/tmp/notes.md'])
 })
 
 test('long assistant replies split below Telegram limits and report truncation', () => {
@@ -538,6 +555,28 @@ test('sendDocument uploads multipart form fields, filename, caption, and bytes',
   assert.equal(body.includes('\r\nX-Test:'), false)
 })
 
+test('sendDocument reads a file path into one multipart body', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-send-path-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const filePath = path.join(dir, '路径 文件.txt')
+  await writeFile(filePath, 'path-file-bytes')
+  const calls = []
+  const api = createTelegramApi('token', {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 11, date: 1700000010 } }) }
+    },
+  })
+
+  const result = await api.sendDocument('42', { filename: '路径 文件.txt', path: filePath }, '路径说明')
+  assert.equal(result.message_id, 11)
+  assert.ok(Buffer.isBuffer(calls[0].init.body))
+  const body = calls[0].init.body.toString('utf8')
+  assert.match(body, /name="caption"\r\n\r\n路径说明\r\n/)
+  assert.match(body, /path-file-bytes/)
+  assert.match(body, /name="document"; filename="路径 文件\.txt"/)
+})
+
 test('getFile and downloadFile retrieve file bytes through the Bot API', async () => {
   const token = '123456:secretTOKEN'
   const payload = Buffer.from([0, 1, 2, 255])
@@ -579,6 +618,7 @@ test('getFile and downloadFile retrieve file bytes through the Bot API', async (
   assert.deepEqual(await api.downloadFile(info.file_path), payload)
   assert.match(calls[1].url, /\/file\/bot123456:secretTOKEN\/documents\/file%201\.bin$/)
   assert.equal(calls[1].init.method, 'GET')
+  assert.equal(calls[1].init.maxBytes, MAX_TELEGRAM_DOWNLOAD_BYTES)
 
   const tooLarge = createTelegramApi(token, {
     fetchImpl: async () => ({
@@ -600,6 +640,18 @@ test('getFile and downloadFile retrieve file bytes through the Bot API', async (
   })
   await assert.rejects(() => denied.downloadFile('missing.bin'), error =>
     error instanceof TelegramApiError && !error.message.includes(token))
+})
+
+test('downloadFile maps a proxy response cap error to the 20 MB message', async () => {
+  const api = createTelegramApi('token', {
+    fetchImpl: async () => {
+      const error = new Error('response too large')
+      error.code = 'response_too_large'
+      throw error
+    },
+  })
+  await assert.rejects(() => api.downloadFile('big.bin'), error =>
+    error instanceof TelegramApiError && /20 MB/.test(error.message))
 })
 
 test('Telegram errors are safe, actionable, and never quote the token', async () => {

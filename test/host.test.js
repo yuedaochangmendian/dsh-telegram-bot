@@ -209,10 +209,14 @@ function createHostHarness(records = {}, dsh = {}) {
       events: async () => ({ records: [], hasMore: false, cursor: 0 }),
     },
     fileUploads: dsh.fileUploads ?? {
-      upload: async (agent, request) => ({
-        receiptId: 'receipt-default',
-        file: { name: request?.name ?? 'file', bytes: Buffer.byteLength(request?.data ?? '', 'base64') },
-      }),
+      uploadStream: async request => {
+        let bytes = 0
+        for await (const chunk of request.data) bytes += chunk.length
+        return {
+          receiptId: 'receipt-default',
+          file: { name: request?.name ?? 'file', bytes },
+        }
+      },
     },
     logger: {
       info: message => logs.push(['info', message]),
@@ -926,14 +930,22 @@ test('incoming Telegram document is downloaded, staged, and attached to the DSH 
       state: async () => ({ running: false, cursor: dshState.seq }),
     },
     fileUploads: {
-      upload: async (agent, request, signal) => {
-        dshState.uploads.push({ agent, request, signal })
+      uploadStream: async request => {
+        const chunks = []
+        for await (const chunk of request.data) chunks.push(Buffer.from(chunk))
+        const data = Buffer.concat(chunks)
+        dshState.uploads.push({
+          sessionId: request.sessionId,
+          request: { name: request.name },
+          signal: request.signal,
+          data,
+        })
         return {
           receiptId: 'receipt-file-1',
           file: {
             attachmentId: 'attachment-1',
             name: request.name,
-            bytes: Buffer.from(request.data, 'base64').length,
+            bytes: data.length,
           },
         }
       },
@@ -953,8 +965,8 @@ test('incoming Telegram document is downloaded, staged, and attached to the DSH 
   await waitFor(() => dshState.prompts.length === 1, 'file prompt was not submitted')
   assert.equal(dshState.uploads.length, 1)
   assert.equal(dshState.uploads[0].request.name, '报告.txt')
-  assert.deepEqual(Buffer.from(dshState.uploads[0].request.data, 'base64'), fileData)
-  assert.ok(dshState.uploads[0].agent)
+  assert.deepEqual(dshState.uploads[0].data, fileData)
+  assert.equal(dshState.uploads[0].sessionId, 's-a')
   assert.deepEqual(dshState.prompts[0].content, [
     { type: 'text', text: '请分析这个文件' },
     { type: 'file', receiptId: 'receipt-file-1' },
