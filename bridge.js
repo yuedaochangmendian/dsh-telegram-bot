@@ -11,6 +11,7 @@ import { readFile, stat } from 'node:fs/promises'
 import nodePath from 'node:path'
 import {
   MAX_TELEGRAM_DOCUMENT_BYTES,
+  MAX_TELEGRAM_DOWNLOAD_BYTES,
   extractAssistantText,
   extractAssistantFileLinks,
   extractPresentedFiles,
@@ -36,6 +37,8 @@ const MAX_TURN_FILE_NOTICES = 5
 const TURN_FILES_PAGE_MESSAGES = 80
 const TURN_FILES_MAX_PAGES = 6
 const TURN_FILES_REQUEST_TIMEOUT_MS = 15_000
+const FILE_DOWNLOAD_TIMEOUT_MS = 130_000
+const FILE_UPLOAD_TIMEOUT_MS = 30_000
 
 const HELP_TEXT = [
   'DSH 对话桥接',
@@ -50,6 +53,7 @@ const HELP_TEXT = [
   '',
   '在 Telegram 输入 / 或点聊天菜单按钮，可直接选择快捷指令。',
   '选定对话后，直接发送文字就会交给它继续任务，完成后回复会发回这里。',
+  '也可以直接发送文件或图片作为附件；文件会下载并附加到所选 DSH 对话（单个不超过 20 MB）。',
   '助手通过 present 交付的文件，或回复中明确链接的本地文件，也会作为文档发送到这里。',
   '需要你在 DSH 中确认或回答的问题不会由机器人代为批准。',
 ].join('\n')
@@ -86,11 +90,12 @@ function recentTimeLabel(value) {
 }
 
 export class TelegramBridge {
-  constructor({ ctx, allowedSet, sendText, sendDocument = null, onChange = () => {}, log = () => {}, signal, queueLimit = 12 }) {
+  constructor({ ctx, allowedSet, sendText, sendDocument = null, downloadFile = null, onChange = () => {}, log = () => {}, signal, queueLimit = 12 }) {
     this.ctx = ctx
     this.allowedSet = allowedSet
     this.sendText = sendText
     this.sendDocument = sendDocument
+    this.downloadFile = downloadFile
     this.onChange = onChange
     this.log = log
     this.signal = signal
@@ -260,12 +265,16 @@ export class TelegramBridge {
     return request.promise
   }
 
-  async handleMessage(chatId, text, kind = 'text') {
+  async handleMessage(chatId, text, kind = 'text', file = null) {
     const chat = String(chatId)
     if (this.disposed || !this.allowedSet.has(chat)) return
     try {
+      if (file && typeof file === 'object') {
+        await this.#acceptPlainText(chat, typeof text === 'string' ? text : '', file)
+        return
+      }
       if (kind !== 'text') {
-        await this.#safeSend(chat, '目前只支持文本消息。发送 /help 查看可用命令。')
+        await this.#safeSend(chat, '目前只支持文本和文件消息。发送 /help 查看可用命令。')
         return
       }
       const command = parseTelegramCommand(text)
@@ -443,27 +452,53 @@ export class TelegramBridge {
     await this.#safeSend(chat, '未知命令。发送 /help 查看可用命令。')
   }
 
-  async #acceptPlainText(chat, rawText) {
-    const text = rawText.trim()
-    if (text === '') return
+  async #acceptPlainText(chat, rawText, file = null) {
+    const text = typeof rawText === 'string' ? rawText.trim() : ''
+    if (text === '' && !file) return
+    if (file) {
+      if (typeof file.fileId !== 'string' || file.fileId.trim() === ''
+        || typeof file.fileName !== 'string' || file.fileName.trim() === '') {
+        await this.#safeSend(chat, '⚠️ 文件消息无效，请在 Telegram 中重新选择文件发送。')
+        return
+      }
+      const declaredSize = Number(file.fileSize)
+      if (Number.isFinite(declaredSize) && declaredSize > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+        await this.#safeSend(chat, `⚠️ 文件「${formatDisplayText(file.fileName, 80, '文件')}」超过 Telegram 的 20 MB 下载上限，无法交给 DSH。请在 DSH 中直接添加该文件。`)
+        return
+      }
+    }
     const workspace = this.#currentWorkspace(chat)
     if (!workspace) {
-      await this.#safeSend(chat, '还没有选择工作区。发送 /workspaces 查看并选择工作区，再选择或新建一个对话。')
+      await this.#safeSend(chat, file
+        ? '还没有选择工作区，文件没有发送。先发送 /workspaces 选择工作区，再选择或新建一个对话。'
+        : '还没有选择工作区。发送 /workspaces 查看并选择工作区，再选择或新建一个对话。')
       return
     }
     const bound = this.#resolveBinding(chat)
     if (!bound) {
-      await this.#safeSend(chat, '当前还没有选择对话。发送 /sessions 查看当前工作区的对话，或发送 /new [标题] 新建一个对话。')
+      await this.#safeSend(chat, file
+        ? '当前还没有选择 DSH 对话，文件没有发送。发送 /sessions 查看当前工作区的对话，或发送 /new [标题] 新建一个对话。'
+        : '当前还没有选择对话。发送 /sessions 查看当前工作区的对话，或发送 /new [标题] 新建一个对话。')
       return
     }
     const label = this.labelsByChat.get(chat)?.sessionTitle
-    const enqueued = this.#enqueue(chat, {
+    const item = {
       chatId: chat,
       sessionId: bound.sessionId,
       workspaceTitle: formatDisplayText(workspace.title, 80, workspace.id),
       sessionTitle: formatDisplayText(label, 80, `未命名对话 · ${String(bound.sessionId).slice(-8)}`),
       text,
-    })
+    }
+    if (file) {
+      item.file = {
+        fileId: file.fileId.trim(),
+        fileName: file.fileName.trim(),
+        fileSize: Number.isFinite(Number(file.fileSize)) ? Number(file.fileSize) : null,
+        mimeType: typeof file.mimeType === 'string' ? file.mimeType : null,
+        mediaKind: typeof file.mediaKind === 'string' ? file.mediaKind : 'document',
+      }
+    }
+    const enqueued = this.#enqueue(chat, item)
     if (!enqueued) {
       await this.#safeSend(chat, `⚠️ 等待队列已满（最多 ${this.queueLimit} 条），请等当前任务完成后再发送。`)
     }
@@ -1026,6 +1061,61 @@ export class TelegramBridge {
     }
   }
 
+  async #stageIncomingFile(agent, file) {
+    if (typeof this.downloadFile !== 'function') {
+      const error = new Error('当前插件没有可用的 Telegram 文件下载通道。')
+      error.code = 'file_transfer_unavailable'
+      throw error
+    }
+    const declaredSize = Number(file.fileSize)
+    if (Number.isFinite(declaredSize) && declaredSize > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+      const error = new Error(`文件「${formatDisplayText(file.fileName, 80, '文件')}」超过 Telegram 的 20 MB 下载上限，无法获取。`)
+      error.code = 'file_too_large'
+      throw error
+    }
+    let data
+    try {
+      data = await this.downloadFile(file.fileId, this.#requestSignal(FILE_DOWNLOAD_TIMEOUT_MS))
+    } catch (error) {
+      this.log('warn', `下载 Telegram 文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+      const wrapped = new Error(error?.message || '下载 Telegram 文件失败，请稍后重试。')
+      wrapped.code = error?.code ?? 'file_download_failed'
+      throw wrapped
+    }
+    if (!data || typeof data.byteLength !== 'number') {
+      const error = new Error('Telegram 文件内容无效。')
+      error.code = 'file_download_failed'
+      throw error
+    }
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data)
+    if (bytes.length > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+      const error = new Error(`文件「${formatDisplayText(file.fileName, 80, '文件')}」超过 Telegram 的 20 MB 下载上限，无法获取。`)
+      error.code = 'file_too_large'
+      throw error
+    }
+    if (!this.ctx.fileUploads || typeof this.ctx.fileUploads.upload !== 'function') {
+      const error = new Error('当前 DSH 不支持附加文件，请更新 DSH 后重试。')
+      error.code = 'file_upload_unavailable'
+      throw error
+    }
+    try {
+      const uploaded = await this.ctx.fileUploads.upload(
+        agent,
+        { data: bytes.toString('base64'), name: file.fileName },
+        this.#requestSignal(FILE_UPLOAD_TIMEOUT_MS),
+      )
+      if (!uploaded || typeof uploaded.receiptId !== 'string' || uploaded.receiptId === '') {
+        throw new Error('DSH 没有返回文件上传凭据。')
+      }
+      return { type: 'file', receiptId: uploaded.receiptId }
+    } catch (error) {
+      this.log('warn', `上传 Telegram 文件到 DSH 失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+      const wrapped = new Error('文件无法附加到所选 DSH 对话，请稍后重试。')
+      wrapped.code = 'file_upload_failed'
+      throw wrapped
+    }
+  }
+
   async #runPrompt(item) {
     const chat = item.chatId
     const { sessionId } = item
@@ -1044,15 +1134,21 @@ export class TelegramBridge {
     const beforeSeq = Number(resolved.agent?.session?.seq)
     const startSeq = Number.isFinite(beforeSeq) ? beforeSeq : 0
     const afterSeq = startSeq - 1
+    const promptContent = []
+    if (item.text !== '') promptContent.push({ type: 'text', text: item.text })
+    if (item.file) promptContent.push(await this.#stageIncomingFile(resolved.agent, item.file))
+    if (promptContent.length === 0) promptContent.push({ type: 'text', text: item.text })
     await this.ctx.sessionController.prompt({
       requestId: randomUUID(),
       sessionId,
       mode: 'queue',
-      content: [{ type: 'text', text: item.text }],
+      content: promptContent,
     }, this.#requestSignal(20_000))
     this.#invalidateRecent(chat)
 
-    await this.#safeSend(chat, `⏳ 已交给「${formatDisplayText(item.sessionTitle, 60, sessionId)}」处理，完成后会在这里回复。`)
+    await this.#safeSend(chat, item.file
+      ? `📎 已收到文件「${formatDisplayText(item.file.fileName, 60, '文件')}」，已交给「${formatDisplayText(item.sessionTitle, 60, sessionId)}」处理，完成后会在这里回复。`
+      : `⏳ 已交给「${formatDisplayText(item.sessionTitle, 60, sessionId)}」处理，完成后会在这里回复。`)
     const startedAt = Date.now()
     let progressSent = false
 
@@ -1157,6 +1253,7 @@ export class TelegramBridge {
     if (error?.code === 'session/workspace-attach-failed') return '对话已创建，但未能加入当前工作区。'
     if (error?.code === 'session/writer-held') return '这个对话当前被另一个 Host 进程占用，暂时无法继续。'
     if (error?.code === 'session/agent-busy') return '这个对话暂时无法接受新消息，请稍后重试。'
+    if (error?.code === 'session/attachment-invalid') return '文件未能附加到所选对话；可能超过 DSH 限制或当前模型不接受附件。'
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return 'DSH 操作超时，请稍后重试。'
     return formatDisplayText(error?.message, 180, 'DSH 服务暂时不可用，请稍后重试。')
   }

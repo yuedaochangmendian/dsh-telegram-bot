@@ -1,6 +1,6 @@
 # Telegram 机器人（DSH 插件）
 
-为 DeepSeek Harness 左侧栏添加 **Telegram** 入口：既能查看和回复消息，也能在 Telegram 里选择工作区与对话，把文字发进该对话继续任务并收回执行结果。
+为 DeepSeek Harness 左侧栏添加 **Telegram** 入口：既能查看和回复消息，也能在 Telegram 里选择工作区与对话，把文字或文件发进该对话继续任务并收回执行结果。
 
 ## 安装
 
@@ -17,8 +17,9 @@ dsh plugin --profile <profile> add github:yuedaochangmendian/dsh-telegram-bot
 ## 功能
 
 - 通过 Telegram Bot API 长轮询接收消息，无需公网 Webhook。
-- 只接受 `allowedUserIds` 中用户本人的私聊文本；群聊、其他用户和 Bot 的消息会被忽略。
-- 在 Telegram 里用内联按钮或命令选择 DSH 工作区与对话；选定后直接发送文字就会继续该 Session 的任务。
+- 只接受 `allowedUserIds` 中用户本人的私聊文本和文件消息；群聊、其他用户和 Bot 的消息会被忽略。
+- 在 Telegram 里用内联按钮或命令选择 DSH 工作区与对话；选定后直接发送文字或文件就会继续该 Session 的任务。
+- 支持从 Telegram 发来的文件消息：`document`，以及 `photo`（取最大尺寸）、`animation`、`audio`、`voice`、`video`、`video_note`。机器人通过 Bot API 下载后（单个不超过 20 MB），按 DSH 附件规则保存并附在用户消息中，说明文字会一并提交；纯文件消息也会生成只含附件的用户消息。未选择工作区或对话时不会下载文件。
 - 选中对话的确认消息和 `/current` 会用 **【Telegram 聊天】** 与 **【DSH 对话】** 两个上下文区块说明：你正在哪里发消息、将续写哪个工作区/对话，并在 **【最近对话】** 下列出该 DSH 对话最近的真实用户与助手文本交流（最多 4 条，并保留最近一条用户提问）。Telegram 摘要按“发言人 · 时间”和正文分块显示，保留段落、列表与换行；系统注入的上下文、思考过程和工具调用不会显示。
 - 侧栏桥接卡片并列显示这两个上下文和同一份最近交流，其中最近对话采用左右气泡：用户消息靠右、助手消息靠左，带角色和时间，正文保留多行排版，长段落更易阅读。
 - 最近交流通过 DSH 的会话历史接口读取：工具调用密集时会自动向更早记录翻页；读取失败会提示并保留上次成功读取的内容。最近交流缓存 15 秒，失败后 30 秒再重试。
@@ -62,7 +63,7 @@ dsh plugin --profile <profile> add github:yuedaochangmendian/dsh-telegram-bot
 1. 在 **插件** 中启用 **Telegram 机器人**，左侧栏会出现 **Telegram**。
 2. 打开页面；如果尚未保存 Token，在 **连接一个 Telegram Bot** 卡片中粘贴 Bot Token 并点击 **保存并连接**。Token 输入框默认隐藏，可用 **显示 / 隐藏** 切换查看。已连接时页面默认只显示紧凑标题栏与消息对话区，点击底部 **连接与概览** 可以展开机器人信息、桥接详情和 Token 设置；展开时对话区保持原有高度，页面自动滚到概览详情，收起后详情隐藏。
 3. 在 Telegram 里给 Bot 发送 `/workspaces`（也可直接输入 `/` 或打开聊天菜单选择快捷指令），点击一个工作区按钮；随后点击一个对话按钮（或发送 `/use 编号`）。快捷指令包括：`/workspaces` 选择工作区、`/sessions` 选择对话、`/current` 查看当前绑定、`/new` 新建对话、`/detach` 解除绑定、`/help` 查看帮助。
-4. 选定对话后，直接发送文字就会交给该对话继续任务；完成后回复会发回 Telegram。
+4. 选定对话后，直接发送文字就会交给该对话继续任务；也可以发送文件或图片作为附件。文件会先下载并保存为 DSH 附件，然后连同说明文字进入该对话；完成后回复会发回 Telegram。
 
 例如选中对话后，机器人会把 **Telegram 聊天**（与 Bot 的私聊、聊天 ID）和 **DSH 对话**（工作区与路径、对话标题、运行状态、最近交流）分开展示，避免把“当前聊天”和“被续写的 DSH 会话”混在一起。
 
@@ -79,7 +80,7 @@ dsh plugin --profile <profile> add github:yuedaochangmendian/dsh-telegram-bot
 | `/detach`（或 `/unbind`） | 解除当前对话绑定，保留工作区 |
 | `/help`（或 `/start`） | 显示帮助 |
 
-面板中的**上方输入框只直接向 Telegram 发送消息**；要推进 DSH 对话，请在 Telegram 里给 Bot 发文字。对话执行期间继续发文字会进入该聊天的等待队列；切换工作区或选择另一个对话会取消尚未发送的排队消息，但不会取消已经在 DSH 中运行的任务。
+面板中的**上方输入框只直接向 Telegram 发送消息**；要推进 DSH 对话，请在 Telegram 里给 Bot 发文字或文件。对话执行期间继续发文字或文件会进入该聊天的等待队列；切换工作区或选择另一个对话会取消尚未发送的排队消息，但不会取消已经在 DSH 中运行的任务。
 
 更换 Token 位于 **连接与概览 → Token 与安全** 中；收起概览会同时隐藏 Token 输入并取消待确认的断开操作。断开连接会移除凭据库中的 Token，但保留本机消息记录。
 
@@ -92,7 +93,7 @@ dsh plugin --profile <profile> add github:yuedaochangmendian/dsh-telegram-bot
 - 文件转发只读取当前 DSH Host 本地可访问的普通文件，来源限于本轮 `deliverables/presented` 事件和助手文字中的本地绝对路径 Markdown 链接；不会递归发送目录，也不会把代码块中的示例链接当作文件。文件会发送到当前白名单私聊，请不要在回复中链接不希望出现在 Telegram 的敏感文件。
 - Host 路由使用 DSH 的 `auth: 'required'` 认证并检查所有者身份；页面只通过同源接口访问 Bot。
 - 快捷指令菜单通过 Bot API `setMyCommands` 同步到私聊范围，菜单内容只包含命令名与说明，不包含 Token、消息或对话数据；它会覆盖该 Bot 在私聊范围的原有指令菜单。同步失败只记录警告，不影响消息收发；启动、保存或更换 Token 时会重新同步。在输入框输入 `/` 或在快捷菜单中点选后，仍需发送该指令消息才会执行。
-- 从 Telegram 发往 DSH 的消息目前仅支持私聊文本（以及图片说明文字），不支持在 Telegram 上传附件或媒体；也不支持群聊、频道、编辑消息、Webhook 或自动重连以外的投递保证。
+- 从 Telegram 发往 DSH 支持私聊文本和文件消息（`document`、`photo`、`animation`、`audio`、`voice`、`video`、`video_note`）；贴纸、位置、联系人等其他消息类型仍会提示不支持。下载受 Telegram Bot API 的 20 MB 限制；超过上限、下载失败或 DSH 附件校验失败会在 Telegram 中提示。仍不支持群聊、频道、编辑消息、Webhook 或自动重连以外的投递保证。
 - Telegram 长轮询由本机网络访问 `api.telegram.org`；插件会先读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 等环境变量和 Windows 系统代理，也可在配置里设置 `proxyUrl`（当前仅支持 `http://` 或 `https://` 代理，不支持 SOCKS）。修改配置后重新加载插件，代理自动探测结果会在每次插件加载时刷新。
 - 如果另一个程序正在轮询同一个 Bot，或该 Bot 设置了 Webhook，Telegram 会返回冲突，页面会提示并进入异常状态。
 - 本机消息记录按 DSH 用户权限保存（文件模式 `0600`，Windows 上由用户目录权限控制），不提供云端同步。
@@ -103,7 +104,7 @@ dsh plugin --profile <profile> add github:yuedaochangmendian/dsh-telegram-bot
 node --test
 ```
 
-测试使用本地假 Telegram API、临时 `DSH_HOME`、模拟工作区/会话服务和内存凭据库，覆盖选择工作区/对话、回调按钮、`/new`、`/detach`、排队、需要 DSH 确认的提示、长时间等待、长回复分段，以及最近交流的提取、多行排版、翻页、失败回退、`/current`、上下文确认消息和侧栏气泡卡片，还包括文件交付事件、本地文件链接提取、去重、multipart 文档上传、缺失文件提示和 Host 端到端发送；不会向 Telegram 发送真实消息。
+测试使用本地假 Telegram API、临时 `DSH_HOME`、模拟工作区/会话服务和内存凭据库，覆盖选择工作区/对话、回调按钮、`/new`、`/detach`、排队、需要 DSH 确认的提示、长时间等待、长回复分段，以及最近交流的提取、多行排版、翻页、失败回退、`/current`、上下文确认消息和侧栏气泡卡片，还包括文件交付事件、本地文件链接提取、去重、multipart 文档上传、缺失文件提示和 Host 端到端发送，以及入站文件消息解析、文件下载、20 MB 限制、DSH 文件上传凭据与 Host 端到端附件提交；不会向 Telegram 发送真实消息。
 
 ---
 

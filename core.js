@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto';
 export const MAX_MESSAGE_LENGTH = 4096;
 export const MAX_TELEGRAM_DOCUMENT_BYTES = 50_000_000;
 export const MAX_TELEGRAM_CAPTION_LENGTH = 1024;
+export const MAX_TELEGRAM_DOWNLOAD_BYTES = 20_000_000;
 export const TELEGRAM_BOT_API = 'https://api.telegram.org';
 export const TELEGRAM_PRIVATE_CHAT_SCOPE = Object.freeze({ type: 'all_private_chats' });
 
@@ -139,25 +140,94 @@ export function isAllowedPrivateCallback(query, allowedSet) {
   return fromId !== null && chatId !== null && fromId === chatId && allowedSet.has(fromId)
 }
 
+function telegramFileName(value, fallback) {
+  const name = typeof value === 'string'
+    ? value.replace(/[\\/]+/g, '_').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+    : ''
+  return cleanText(name || fallback, 200)
+}
+
+/**
+ * Normalize Telegram's downloadable media fields into one generic file
+ * descriptor. Photos use their largest size; all media are submitted to DSH
+ * as files so every file type follows the same durable attachment path.
+ */
+function telegramFileFromMessage(message) {
+  const fallbackBase = `telegram-${String(message?.message_id ?? 'file')}`
+  const candidate = (value, mediaKind, extension, defaultMime) => {
+    if (!value || typeof value !== 'object' || typeof value.file_id !== 'string') return null
+    const fileId = cleanText(value.file_id.trim(), 500)
+    if (fileId === '') return null
+    const size = Number(value.file_size)
+    return {
+      fileId,
+      fileName: telegramFileName(value.file_name, `${fallbackBase}-${mediaKind}${extension}`),
+      fileSize: Number.isSafeInteger(size) && size >= 0 ? size : null,
+      mimeType: typeof value.mime_type === 'string' && value.mime_type.trim() !== ''
+        ? cleanText(value.mime_type, 120)
+        : defaultMime,
+      mediaKind,
+    }
+  }
+  const direct = candidate(message?.document, 'document', '', 'application/octet-stream')
+  if (direct) return direct
+  if (Array.isArray(message?.photo)) {
+    let largest = null
+    for (const photo of message.photo) {
+      if (!photo || typeof photo !== 'object') continue
+      const area = Math.max(0, Number(photo.width) || 0) * Math.max(0, Number(photo.height) || 0)
+      if (!largest || area >= largest.area) largest = { ...photo, area }
+    }
+    const photo = largest && candidate(largest, 'photo', '.jpg', 'image/jpeg')
+    if (photo) return photo
+  }
+  for (const [field, mediaKind, extension, mimeType] of [
+    ['animation', 'animation', '.mp4', 'video/mp4'],
+    ['audio', 'audio', '.mp3', 'audio/mpeg'],
+    ['voice', 'voice', '.ogg', 'audio/ogg'],
+    ['video', 'video', '.mp4', 'video/mp4'],
+    ['video_note', 'video_note', '.mp4', 'video/mp4'],
+  ]) {
+    const file = candidate(message?.[field], mediaKind, extension, mimeType)
+    if (file) return file
+  }
+  return null
+}
+
 export function normalizeIncomingMessage(update, now = Date.now()) {
   const message = update?.message
   if (!message || typeof message !== 'object') return null
+  const date = Number(message.date)
+  const messageId = Number(message.message_id)
+  const shared = {
+    id: `in:${String(update.update_id)}:${String(message.message_id)}`,
+    direction: 'in',
+    messageId: Number.isFinite(messageId) ? messageId : null,
+    at: Number.isFinite(date) && date > 0 ? date * 1000 : now,
+    author: authorName(message.from),
+    username: typeof message.from?.username === 'string' ? cleanText(message.from.username, 120) : null,
+  }
+  const file = telegramFileFromMessage(message)
+  if (file) {
+    const caption = typeof message.caption === 'string' ? cleanText(message.caption, MAX_MESSAGE_LENGTH) : ''
+    const label = caption === '' ? `📎 ${file.fileName}` : `📎 ${file.fileName}\n${caption}`
+    return {
+      ...shared,
+      kind: 'file',
+      text: cleanText(label, MAX_MESSAGE_LENGTH),
+      caption,
+      file,
+    }
+  }
   const rawText = typeof message.text === 'string'
     ? message.text
     : typeof message.caption === 'string'
       ? message.caption
       : null
-  const date = Number(message.date)
-  const messageId = Number(message.message_id)
   return {
-    id: `in:${String(update.update_id)}:${String(message.message_id)}`,
-    direction: 'in',
+    ...shared,
     kind: rawText === null ? 'unsupported' : 'text',
     text: rawText === null ? '' : cleanText(rawText, MAX_MESSAGE_LENGTH),
-    messageId: Number.isFinite(messageId) ? messageId : null,
-    at: Number.isFinite(date) && date > 0 ? date * 1000 : now,
-    author: authorName(message.from),
-    username: typeof message.from?.username === 'string' ? cleanText(message.from.username, 120) : null,
   }
 }
 
@@ -863,6 +933,69 @@ export function createTelegramApi(token, options = {}) {
         link_preview_options: { is_disabled: true },
         ...extra,
       }, signal, 20000)
+    },
+    getFile(fileId, signal) {
+      if (typeof fileId !== 'string' || fileId.trim() === '') {
+        return Promise.reject(new TelegramApiError('文件标识无效。', { code: 0 }))
+      }
+      return call('getFile', { file_id: fileId }, signal, 15000)
+    },
+    async downloadFile(filePath, signal = undefined) {
+      if (!token || typeof token !== 'string') {
+        throw new TelegramApiError('未配置 Bot Token。', { code: 0 })
+      }
+      if (typeof filePath !== 'string' || filePath.trim() === '' || filePath.includes('\u0000')) {
+        throw new TelegramApiError('文件路径无效。', { code: 0 })
+      }
+      if (signal?.aborted) throw new TelegramAbortError()
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, 120000)
+      const forwardAbort = () => controller.abort()
+      signal?.addEventListener('abort', forwardAbort, { once: true })
+      try {
+        const segments = filePath.replace(/\\/g, '/').split('/').filter(segment => segment !== '')
+        const fileUrl = `${TELEGRAM_BOT_API}/file/bot${token}/${segments.map(encodeURIComponent).join('/')}`
+        const response = await fetchImpl(fileUrl, { method: 'GET', signal: controller.signal })
+        if (!response.ok) {
+          let data = null
+          try {
+            data = await response.json()
+          } catch {
+            data = null
+          }
+          const code = Number(data?.error_code) || response.status
+          const retryAfter = Number(data?.parameters?.retry_after)
+          throw publicTelegramError(
+            code,
+            typeof data?.description === 'string' ? data.description : '',
+            retryAfter,
+            token,
+          )
+        }
+        const declaredSize = Number(response.headers?.get?.('content-length'))
+        if (Number.isFinite(declaredSize) && declaredSize > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+          throw new TelegramApiError('文件超过 Telegram 的 20 MB 下载上限，无法获取。', { code: 0 })
+        }
+        const data = Buffer.from(await response.arrayBuffer())
+        if (data.length > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+          throw new TelegramApiError('文件超过 Telegram 的 20 MB 下载上限，无法获取。', { code: 0 })
+        }
+        return data
+      } catch (error) {
+        if (error instanceof TelegramApiError) throw error
+        if (signal?.aborted) throw new TelegramAbortError()
+        if (timedOut) {
+          throw new TelegramApiError('下载 Telegram 文件超时，请稍后重试。', { code: 0, network: true })
+        }
+        throw new TelegramApiError('无法下载 Telegram 文件，请检查网络或代理设置。', { code: 0, network: true })
+      } finally {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', forwardAbort)
+      }
     },
     sendDocument(chatId, file, caption = '', signal = undefined) {
       if (!file || typeof file.filename !== 'string' || file.data === undefined || file.data === null) {

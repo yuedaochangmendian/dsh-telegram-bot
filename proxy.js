@@ -211,17 +211,25 @@ function requestThroughSocket({ socket, target, method, headers, body, signal })
       const chunks = []
       response.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
       response.on('end', () => {
-        let parsed = null
-        try {
-          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        } catch {
-          parsed = null
-        }
+        const raw = Buffer.concat(chunks)
+        const contentType = response.headers['content-type']
         const status = response.statusCode ?? 0
         resolve({
           ok: status >= 200 && status < 300,
           status,
-          json: async () => parsed,
+          headers: {
+            get(name) {
+              return String(name).toLowerCase() === 'content-type' ? contentType ?? null : null
+            },
+          },
+          json: async () => {
+            try {
+              return JSON.parse(raw.toString('utf8'))
+            } catch {
+              return null
+            }
+          },
+          arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
         })
       })
       response.on('error', reject)

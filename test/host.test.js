@@ -43,13 +43,34 @@ function createTelegramFetch() {
     calls: [],
     queues: new Map(),
     waiters: new Set(),
+    files: new Map(),
     nextMessageId: 500,
     rejectCommands: false,
     rejectMarkdown: false,
   }
 
   async function fetchImpl(url, init = {}) {
-    const found = /\/bot([^/]+)\/(getMe|getUpdates|sendMessage|sendDocument|answerCallbackQuery|setMyCommands)$/.exec(url)
+    const fileDownload = /^https:\/\/api\.telegram\.org\/file\/bot([^/]+)\/(.+)$/.exec(url)
+    if (fileDownload) {
+      const token = fileDownload[1]
+      const filePath = fileDownload[2].split('/').map(decodeURIComponent).join('/')
+      state.calls.push({ token, method: 'downloadFile', path: filePath, url })
+      const file = [...state.files.values()].find(entry => entry.file_path === filePath)
+      if (!file) {
+        return {
+          ok: false, status: 404,
+          json: async () => ({ ok: false, error_code: 404, description: 'Not Found' }),
+        }
+      }
+      const data = Buffer.from(file.data)
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: name => String(name).toLowerCase() === 'content-length' ? String(data.length) : null },
+        arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+      }
+    }
+    const found = /\/bot([^/]+)\/(getMe|getUpdates|getFile|sendMessage|sendDocument|answerCallbackQuery|setMyCommands)$/.exec(url)
     assert.ok(found, `unexpected Telegram URL: ${url}`)
     const [, token, method] = found
     const multipart = Buffer.isBuffer(init.body)
@@ -99,6 +120,22 @@ function createTelegramFetch() {
         }
         if (init.signal?.aborted) abort()
         else init.signal?.addEventListener('abort', abort, { once: true })
+      })
+    }
+
+    if (method === 'getFile') {
+      const file = state.files.get(payload.file_id)
+      if (!file) {
+        return jsonResponse(400, { ok: false, error_code: 400, description: 'Bad Request: invalid file_id' })
+      }
+      return jsonResponse(200, {
+        ok: true,
+        result: {
+          file_id: payload.file_id,
+          file_unique_id: 'unique-file',
+          file_size: file.data.length,
+          file_path: file.file_path,
+        },
       })
     }
 
@@ -170,6 +207,12 @@ function createHostHarness(records = {}, dsh = {}) {
     sessionController: dsh.sessionController ?? {
       list: async () => ({ items: [] }),
       events: async () => ({ records: [], hasMore: false, cursor: 0 }),
+    },
+    fileUploads: dsh.fileUploads ?? {
+      upload: async (agent, request) => ({
+        receiptId: 'receipt-default',
+        file: { name: request?.name ?? 'file', bytes: Buffer.byteLength(request?.data ?? '', 'base64') },
+      }),
     },
     logger: {
       info: message => logs.push(['info', message]),
@@ -382,7 +425,7 @@ test('host filters updates, persists local history, sends replies, and keeps the
   const guidance = state.messages.slice(3)
   assert.equal(guidance.every(message => message.direction === 'out'), true)
   assert.equal(guidance.filter(message => /还没有选择工作区/.test(message.text)).length, 2)
-  assert.equal(guidance.filter(message => /目前只支持文本消息/.test(message.text)).length, 1)
+  assert.equal(guidance.filter(message => /目前只支持文本和文件消息/.test(message.text)).length, 1)
   assert.equal(JSON.stringify(state).includes('should not be stored'), false)
   assert.equal(JSON.stringify(state).includes('group message must be ignored'), false)
   assert.equal(JSON.stringify(state).includes(TOKEN), false)
@@ -785,4 +828,150 @@ test('quick command sync failure is logged without the token and polling still s
   assert.equal(telegram.state.calls.filter(call => call.method === 'setMyCommands').length, 2)
   assert.ok(harness.logs.some(([level, message]) => level === 'warn' && message.includes('快捷指令同步失败')))
   assert.equal(harness.logs.some(([, message]) => String(message).includes(TOKEN)), false)
+})
+
+test('incoming Telegram document is downloaded, staged, and attached to the DSH prompt', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-inbound-file-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  const fileData = Buffer.from('inbound file bytes', 'utf8')
+  telegram.state.files.set('tg-doc-1', { file_path: 'documents/报告.txt', data: fileData })
+  telegram.state.queues.set(TOKEN, [
+    [{
+      update_id: 70,
+      message: {
+        message_id: 10, date: 1700000100,
+        from: { id: 42, is_bot: false, first_name: 'Owner' },
+        chat: { id: 42, type: 'private' }, text: '/workspace 1',
+      },
+    }],
+    [{
+      update_id: 71,
+      message: {
+        message_id: 11, date: 1700000101,
+        from: { id: 42, is_bot: false, first_name: 'Owner' },
+        chat: { id: 42, type: 'private' }, text: '/use 1',
+      },
+    }],
+    [{
+      update_id: 72,
+      message: {
+        message_id: 12, date: 1700000102,
+        from: { id: 42, is_bot: false, first_name: 'Owner' },
+        chat: { id: 42, type: 'private' },
+        caption: '请分析这个文件',
+        document: {
+          file_id: 'tg-doc-1',
+          file_unique_id: 'unique-1',
+          file_name: '报告.txt',
+          mime_type: 'text/plain',
+          file_size: fileData.length,
+        },
+      },
+    }],
+  ])
+  globalThis.fetch = telegram.fetchImpl
+
+  const workspace = {
+    id: 'ws-a',
+    title: 'Alpha',
+    defaultEnvironmentId: 'env-a',
+    sessionIds: ['s-a'],
+  }
+  const summary = {
+    sessionId: 's-a',
+    updatedAt: 100,
+    running: false,
+    blank: false,
+    projections: { values: { title: 'File task' } },
+  }
+  const dshState = { prompts: [], uploads: [], seq: 10 }
+  const dshServices = {
+    agents: { get: () => undefined },
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      environments: { mainDirectory: () => 'E:\\alpha' },
+      list: () => [workspace],
+      get: id => id === workspace.id ? workspace : undefined,
+    },
+    sessionController: {
+      list: async () => ({ items: [summary] }),
+      create: async () => ({ sessionId: 's-new' }),
+      rename: async request => ({ title: request.title, seq: 1 }),
+      resolveAgent: async () => ({ agent: { session: { seq: dshState.seq } } }),
+      prompt: async request => {
+        dshState.prompts.push(request)
+        return { accepted: true }
+      },
+      events: async () => ({ records: [], hasMore: false, cursor: dshState.seq }),
+      wait: async () => {
+        dshState.seq += 2
+        return {
+          reason: 'idle',
+          state: { cursor: dshState.seq },
+          output: {
+            records: [{
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq: dshState.seq,
+                data: { message: { content: [{ type: 'text', text: '已收到文件并处理' }] } },
+              },
+            }],
+          },
+        }
+      },
+      state: async () => ({ running: false, cursor: dshState.seq }),
+    },
+    fileUploads: {
+      upload: async (agent, request, signal) => {
+        dshState.uploads.push({ agent, request, signal })
+        return {
+          receiptId: 'receipt-file-1',
+          file: {
+            attachmentId: 'attachment-1',
+            name: request.name,
+            bytes: Buffer.from(request.data, 'base64').length,
+          },
+        }
+      },
+    },
+  }
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } }, dshServices)
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(50)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(() => dshState.prompts.length === 1, 'file prompt was not submitted')
+  assert.equal(dshState.uploads.length, 1)
+  assert.equal(dshState.uploads[0].request.name, '报告.txt')
+  assert.deepEqual(Buffer.from(dshState.uploads[0].request.data, 'base64'), fileData)
+  assert.ok(dshState.uploads[0].agent)
+  assert.deepEqual(dshState.prompts[0].content, [
+    { type: 'text', text: '请分析这个文件' },
+    { type: 'file', receiptId: 'receipt-file-1' },
+  ])
+  assert.equal(telegram.state.calls.some(call =>
+    call.method === 'getFile' && call.payload.file_id === 'tg-doc-1'), true)
+  assert.equal(telegram.state.calls.some(call =>
+    call.method === 'downloadFile' && call.path === 'documents/报告.txt'), true)
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.text === '已收到文件并处理'), 'file reply was not relayed')
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('📎 已收到文件「报告.txt」')),
+  'file acknowledgement was not sent')
+  const state = await readState(harness.routes)
+  const fileMessage = state.messages.find(message =>
+    message.direction === 'in' && message.text === '📎 报告.txt\n请分析这个文件')
+  assert.ok(fileMessage)
+  assert.equal(fileMessage.kind, 'text')
+  assert.equal('file' in fileMessage, false)
 })

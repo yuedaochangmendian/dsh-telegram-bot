@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_TELEGRAM_DOWNLOAD_BYTES,
   TELEGRAM_PRIVATE_CHAT_SCOPE,
   TelegramApiError,
   createTelegramApi,
@@ -299,6 +300,92 @@ test('incoming updates become bounded text or unsupported entries', () => {
   assert.equal(long.text.length, 4096)
 })
 
+test('incoming Telegram documents and media become file messages', () => {
+  const base = {
+    date: 1700000010,
+    from: { first_name: 'Ada' },
+    chat: { id: 42, type: 'private' },
+  }
+  const document = normalizeIncomingMessage({
+    update_id: 12,
+    message: {
+      ...base,
+      message_id: 12,
+      caption: '请检查这份报告',
+      document: {
+        file_id: 'doc-1',
+        file_unique_id: 'unique-1',
+        file_name: '最终 报告.pdf',
+        mime_type: 'application/pdf',
+        file_size: 1234,
+      },
+    },
+  }, 10)
+  assert.deepEqual(document, {
+    id: 'in:12:12',
+    direction: 'in',
+    kind: 'file',
+    text: '📎 最终 报告.pdf\n请检查这份报告',
+    caption: '请检查这份报告',
+    file: {
+      fileId: 'doc-1',
+      fileName: '最终 报告.pdf',
+      fileSize: 1234,
+      mimeType: 'application/pdf',
+      mediaKind: 'document',
+    },
+    messageId: 12,
+    at: 1700000010000,
+    author: 'Ada',
+    username: null,
+  })
+
+  const photo = normalizeIncomingMessage({
+    update_id: 13,
+    message: {
+      ...base,
+      message_id: 13,
+      date: 1700000011,
+      photo: [
+        { file_id: 'small', width: 100, height: 100, file_size: 100 },
+        { file_id: 'large', width: 800, height: 600, file_size: 5000 },
+      ],
+    },
+  }, 10)
+  assert.equal(photo.kind, 'file')
+  assert.equal(photo.file.fileId, 'large')
+  assert.equal(photo.file.fileName, 'telegram-13-photo.jpg')
+  assert.equal(photo.file.fileSize, 5000)
+  assert.equal(photo.file.mimeType, 'image/jpeg')
+  assert.equal(photo.file.mediaKind, 'photo')
+  assert.equal(photo.text, '📎 telegram-13-photo.jpg')
+  assert.equal(photo.caption, '')
+
+  const video = normalizeIncomingMessage({
+    update_id: 14,
+    message: {
+      ...base,
+      message_id: 14,
+      date: 1700000012,
+      video: { file_id: 'video-1', file_name: 'clip.mp4', mime_type: 'video/mp4', file_size: 999 },
+    },
+  }, 10)
+  assert.equal(video.kind, 'file')
+  assert.equal(video.file.fileName, 'clip.mp4')
+  assert.equal(video.file.mediaKind, 'video')
+
+  const sanitized = normalizeIncomingMessage({
+    update_id: 15,
+    message: {
+      ...base,
+      message_id: 15,
+      date: 1700000013,
+      document: { file_id: 'doc-2', file_name: '../a\\b.txt' },
+    },
+  }, 10)
+  assert.equal(sanitized.file.fileName, '.._a_b.txt')
+})
+
 test('normalizeBot keeps only display metadata', () => {
   assert.deepEqual(normalizeBot({ id: 5, first_name: 'Desk', username: 'desk_bot', token: 'ignored' }), {
     id: '5', firstName: 'Desk', username: 'desk_bot',
@@ -449,6 +536,70 @@ test('sendDocument uploads multipart form fields, filename, caption, and bytes',
   assert.ok(body.endsWith(`\r\n--${boundary}--\r\n`))
   assert.equal(body.includes('secretTOKEN'), false)
   assert.equal(body.includes('\r\nX-Test:'), false)
+})
+
+test('getFile and downloadFile retrieve file bytes through the Bot API', async () => {
+  const token = '123456:secretTOKEN'
+  const payload = Buffer.from([0, 1, 2, 255])
+  const calls = []
+  const api = createTelegramApi(token, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      if (url.endsWith('/getFile')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              file_id: 'file-1',
+              file_unique_id: 'unique-1',
+              file_size: payload.length,
+              file_path: 'documents/file 1.bin',
+            },
+          }),
+        }
+      }
+      if (url.includes('/file/bot')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: name => String(name).toLowerCase() === 'content-length' ? String(payload.length) : null,
+          },
+          arrayBuffer: async () => payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+        }
+      }
+      throw new Error('unexpected URL')
+    },
+  })
+  const info = await api.getFile('file-1')
+  assert.equal(info.file_path, 'documents/file 1.bin')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { file_id: 'file-1' })
+  assert.deepEqual(await api.downloadFile(info.file_path), payload)
+  assert.match(calls[1].url, /\/file\/bot123456:secretTOKEN\/documents\/file%201\.bin$/)
+  assert.equal(calls[1].init.method, 'GET')
+
+  const tooLarge = createTelegramApi(token, {
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => String(MAX_TELEGRAM_DOWNLOAD_BYTES + 1) },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    }),
+  })
+  await assert.rejects(() => tooLarge.downloadFile('big.bin'), error =>
+    error instanceof TelegramApiError && /20 MB/.test(error.message))
+
+  const denied = createTelegramApi(token, {
+    fetchImpl: async () => ({
+      ok: false,
+      status: 404,
+      json: async () => ({ ok: false, error_code: 404, description: `Not Found ${token}` }),
+    }),
+  })
+  await assert.rejects(() => denied.downloadFile('missing.bin'), error =>
+    error instanceof TelegramApiError && !error.message.includes(token))
 })
 
 test('Telegram errors are safe, actionable, and never quote the token', async () => {

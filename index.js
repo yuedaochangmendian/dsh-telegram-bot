@@ -11,6 +11,7 @@ import path from 'node:path'
 import {
   MAX_MESSAGE_LENGTH,
   MAX_TELEGRAM_DOCUMENT_BYTES,
+  MAX_TELEGRAM_DOWNLOAD_BYTES,
   TELEGRAM_PRIVATE_CHAT_SCOPE,
   TelegramAbortError,
   TelegramApiError,
@@ -27,7 +28,7 @@ import {
 import { TelegramBridge } from './bridge.js'
 import { createProxyFetch, resolveAutoProxyUrl } from './proxy.js'
 
-export const inject = ['webServer', 'credentials', 'agents', 'workspaceRegistry', 'sessionController']
+export const inject = ['webServer', 'credentials', 'agents', 'workspaceRegistry', 'sessionController', 'fileUploads']
 
 const API_PREFIX = '/plugins/dsh-telegram-bot'
 const RECORD_KEY = 'dsh-telegram-bot/bot'
@@ -287,6 +288,24 @@ export function apply(ctx, config = {}) {
     return createTelegramApi(tokenValue, fetchImpl ? { fetchImpl } : undefined)
   }
 
+  async function downloadIncomingFile(fileId, signal) {
+    const api = await telegramApi(token)
+    const info = await api.getFile(fileId, signal)
+    const size = Number(info?.file_size)
+    if (Number.isFinite(size) && size > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+      const error = new Error('文件超过 Telegram 的 20 MB 下载上限，无法获取。')
+      error.code = 'file_too_large'
+      throw error
+    }
+    const filePath = typeof info?.file_path === 'string' ? info.file_path : ''
+    if (filePath === '') {
+      const error = new Error('Telegram 没有返回可下载的文件路径。')
+      error.code = 'file_download_failed'
+      throw error
+    }
+    return api.downloadFile(filePath, signal)
+  }
+
   async function syncQuickCommands(api, signal) {
     let synced = true
     for (const [language, languageCode] of [['zh', undefined], ['en', 'en']]) {
@@ -343,14 +362,23 @@ export function apply(ctx, config = {}) {
       }
       const normalized = normalizeIncomingMessage(update)
       if (!normalized) continue
-      messages.push(normalized)
+      const file = normalized.kind === 'file' ? normalized.file : null
+      if (file) {
+        const visible = { ...normalized, kind: 'text' }
+        delete visible.file
+        delete visible.caption
+        messages.push(visible)
+      } else {
+        messages.push(normalized)
+      }
       if (messages.length > MAX_MESSAGES) messages.splice(0, messages.length - MAX_MESSAGES)
       stats.received += 1
       events.push({
         type: 'message',
         chatId: String(message.chat.id),
-        text: normalized.text,
+        text: file ? normalized.caption : normalized.text,
         kind: normalized.kind,
+        file,
       })
     }
     if (changed) {
@@ -375,7 +403,7 @@ export function apply(ctx, config = {}) {
     if (!bridge) return
     for (const event of events) {
       if (event.type === 'message') {
-        scheduleInbound(event.chatId, () => bridge.handleMessage(event.chatId, event.text, event.kind))
+        scheduleInbound(event.chatId, () => bridge.handleMessage(event.chatId, event.text, event.kind, event.file))
       } else if (event.type === 'callback') {
         const callback = event.callback
         const chatId = String(callback.message?.chat?.id ?? callback.from?.id ?? '')
@@ -667,6 +695,7 @@ export function apply(ctx, config = {}) {
     allowedSet: settings.allowedSet,
     sendText: (chatId, text, extra, options) => sendOutbound(chatId, text, extra, options),
     sendDocument: (chatId, file, caption, signal) => sendOutboundDocument(chatId, file, caption, signal),
+    downloadFile: (fileId, signal) => downloadIncomingFile(fileId, signal),
     onChange: () => {
       touch()
       void queuePersist()

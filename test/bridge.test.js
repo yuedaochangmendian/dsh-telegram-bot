@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { extractAssistantText } from '../core.js'
+import { MAX_TELEGRAM_DOWNLOAD_BYTES, extractAssistantText } from '../core.js'
 import { TelegramBridge } from '../bridge.js'
 
 function wait(ms) {
@@ -57,6 +57,8 @@ class FakeDsh {
     this.recentRecords = []
     this.recentImpl = null
     this.recentCalls = []
+    this.uploads = []
+    this.uploadImpl = null
 
     this.agents = {
       get: id => this.liveAgents.get(id),
@@ -120,6 +122,19 @@ class FakeDsh {
         cursor: this.seqBySession.get(request.sessionId) ?? 0,
       }),
     }
+    this.fileUploads = {
+      upload: async (agent, request, signal) => {
+        this.uploads.push({ agent, request, signal })
+        if (this.uploadImpl) return this.uploadImpl(agent, request, signal)
+        return {
+          receiptId: `receipt-${this.uploads.length}`,
+          file: {
+            name: request?.name ?? 'file',
+            bytes: Buffer.from(request?.data ?? '', 'base64').length,
+          },
+        }
+      },
+    }
   }
 
   async defaultWait(request) {
@@ -146,6 +161,7 @@ class FakeDsh {
 function makeHarness(dsh = new FakeDsh(), options = {}) {
   const sent = []
   const documents = []
+  const downloads = []
   let changes = 0
   const controller = new AbortController()
   const bridge = new TelegramBridge({
@@ -163,12 +179,16 @@ function makeHarness(dsh = new FakeDsh(), options = {}) {
         signal,
       })
     }),
+    downloadFile: options.downloadFile ?? (async (fileId, signal) => {
+      downloads.push({ fileId, signal })
+      throw Object.assign(new Error('Telegram file download failed'), { code: 'file_download_failed' })
+    }),
     onChange: () => { changes += 1 },
     log: () => {},
     signal: controller.signal,
     queueLimit: options.queueLimit ?? 12,
   })
-  return { dsh, bridge, sent, documents, changes: () => changes, controller }
+  return { dsh, bridge, sent, documents, downloads, changes: () => changes, controller }
 }
 
 test('selecting a workspace and conversation from Telegram continues that DSH conversation', async () => {
@@ -624,4 +644,106 @@ test('missing presented files are reported without blocking the reply', async ()
   assert.ok(notice)
   assert.match(notice.text, /缺失的文件[^\n]*\.txt/)
   assert.match(notice.text, /不存在或不是普通文件/)
+})
+
+test('incoming file message downloads, stages, and prompts with caption and receipt', async () => {
+  const downloaded = []
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async (fileId, signal) => {
+      downloaded.push({ fileId, signal })
+      return Buffer.from('文件内容')
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '请分析这个文件', 'file', {
+    fileId: 'tg-doc-1',
+    fileName: '报告.txt',
+    fileSize: 12,
+    mimeType: 'text/plain',
+    mediaKind: 'document',
+  })
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'file prompt was not submitted')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+
+  assert.equal(downloaded.length, 1)
+  assert.equal(downloaded[0].fileId, 'tg-doc-1')
+  assert.ok(downloaded[0].signal)
+  assert.equal(h.dsh.uploads.length, 1)
+  assert.equal(h.dsh.uploads[0].request.name, '报告.txt')
+  assert.equal(Buffer.from(h.dsh.uploads[0].request.data, 'base64').toString('utf8'), '文件内容')
+  assert.ok(h.dsh.uploads[0].agent)
+  assert.deepEqual(h.dsh.promptCalls[0].content, [
+    { type: 'text', text: '请分析这个文件' },
+    { type: 'file', receiptId: 'receipt-1' },
+  ])
+  assert.ok(h.sent.some(message => message.text.includes('📎 已收到文件「报告.txt」')))
+  await waitFor(() => h.sent.some(message => message.text === '回复：请分析这个文件'), 'file reply missing')
+})
+
+test('file-only message prompts with only the staged file part', async () => {
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async () => Buffer.from('abc'),
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '', 'file', {
+    fileId: 'tg-doc-2',
+    fileName: 'empty-caption.bin',
+    fileSize: 3,
+    mimeType: 'application/octet-stream',
+    mediaKind: 'document',
+  })
+  await waitFor(() => h.dsh.promptCalls.length === 1, 'file-only prompt was not submitted')
+  assert.deepEqual(h.dsh.promptCalls[0].content, [{ type: 'file', receiptId: 'receipt-1' }])
+  assert.ok(h.sent.some(message => message.text.includes('📎 已收到文件「empty-caption.bin」')))
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})
+
+test('oversized incoming file is rejected before download', async () => {
+  let downloads = 0
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async () => {
+      downloads += 1
+      return Buffer.from('x')
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '', 'file', {
+    fileId: 'too-big',
+    fileName: '大文件.bin',
+    fileSize: MAX_TELEGRAM_DOWNLOAD_BYTES + 1,
+    mimeType: 'application/octet-stream',
+    mediaKind: 'document',
+  })
+  assert.equal(downloads, 0)
+  assert.match(h.sent.at(-1).text, /超过 Telegram 的 20 MB 下载上限/)
+  assert.equal(h.dsh.promptCalls.length, 0)
+})
+
+test('a failed file download is reported and the queue continues', async () => {
+  let attempts = 0
+  const h = makeHarness(new FakeDsh(), {
+    downloadFile: async () => {
+      attempts += 1
+      throw Object.assign(new Error('无法下载 Telegram 文件，请稍后重试。'), { code: 'file_download_failed' })
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '', 'file', {
+    fileId: 'broken',
+    fileName: 'broken.bin',
+    fileSize: 4,
+    mimeType: 'application/octet-stream',
+    mediaKind: 'document',
+  })
+  await waitFor(() => h.sent.some(message => message.text.includes('⚠️ 处理失败：无法下载 Telegram 文件')))
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+  await h.bridge.handleMessage('42', '后续文字')
+  await waitFor(() => h.sent.some(message => message.text === '回复：后续文字'))
+  assert.equal(attempts, 1)
+  assert.equal(h.dsh.uploads.length, 0)
+  assert.equal(h.dsh.promptCalls.length, 1)
 })
