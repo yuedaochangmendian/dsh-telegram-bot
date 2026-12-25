@@ -7,8 +7,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { readFile, stat } from 'node:fs/promises'
+import nodePath from 'node:path'
 import {
+  MAX_TELEGRAM_DOCUMENT_BYTES,
   extractAssistantText,
+  extractAssistantFileLinks,
+  extractPresentedFiles,
   extractRecentConversation,
   formatDisplayText,
   parseTelegramCommand,
@@ -26,6 +31,11 @@ const RECENT_MAX_PAGES = 3
 const RECENT_REQUEST_TIMEOUT_MS = 15_000
 const RECENT_FRESH_MS = 15_000
 const RECENT_ERROR_FRESH_MS = 30_000
+const MAX_TURN_FILES = 10
+const MAX_TURN_FILE_NOTICES = 5
+const TURN_FILES_PAGE_MESSAGES = 80
+const TURN_FILES_MAX_PAGES = 6
+const TURN_FILES_REQUEST_TIMEOUT_MS = 15_000
 
 const HELP_TEXT = [
   'DSH 对话桥接',
@@ -40,6 +50,7 @@ const HELP_TEXT = [
   '',
   '在 Telegram 输入 / 或点聊天菜单按钮，可直接选择快捷指令。',
   '选定对话后，直接发送文字就会交给它继续任务，完成后回复会发回这里。',
+  '助手通过 present 交付的文件，或回复中明确链接的本地文件，也会作为文档发送到这里。',
   '需要你在 DSH 中确认或回答的问题不会由机器人代为批准。',
 ].join('\n')
 
@@ -75,10 +86,11 @@ function recentTimeLabel(value) {
 }
 
 export class TelegramBridge {
-  constructor({ ctx, allowedSet, sendText, onChange = () => {}, log = () => {}, signal, queueLimit = 12 }) {
+  constructor({ ctx, allowedSet, sendText, sendDocument = null, onChange = () => {}, log = () => {}, signal, queueLimit = 12 }) {
     this.ctx = ctx
     this.allowedSet = allowedSet
     this.sendText = sendText
+    this.sendDocument = sendDocument
     this.onChange = onChange
     this.log = log
     this.signal = signal
@@ -577,6 +589,139 @@ export class TelegramBridge {
     return lines
   }
 
+  async #collectPresentedFiles(sessionId, afterSeq, throughSeq) {
+    const collected = []
+    let beforeSeq = null
+    const initialCursor = Number(throughSeq)
+    let cursor = Number.isFinite(initialCursor) ? initialCursor : null
+    let pages = 0
+    while (pages < TURN_FILES_MAX_PAGES) {
+      const request = {
+        address: { kind: 'session', sessionId },
+        maxMessages: TURN_FILES_PAGE_MESSAGES,
+      }
+      if (beforeSeq !== null) request.beforeSeq = beforeSeq
+      if (cursor !== null) request.throughSeq = cursor
+      const page = await this.ctx.sessionController.events(request, this.#requestSignal(TURN_FILES_REQUEST_TIMEOUT_MS))
+      pages += 1
+      const records = Array.isArray(page?.records) ? page.records : []
+      if (records.length === 0) break
+      for (const record of records) collected.push(record)
+      let oldestSeq = null
+      let newestSeq = null
+      for (const record of records) {
+        const event = record?.type === 'event' ? record.event : record?.event ?? record
+        const seq = Number(event?.seq)
+        if (!Number.isFinite(seq)) continue
+        if (oldestSeq === null || seq < oldestSeq) oldestSeq = seq
+        if (newestSeq === null || seq > newestSeq) newestSeq = seq
+      }
+      if (oldestSeq === null || oldestSeq <= afterSeq) break
+      if (page?.hasMore !== true) break
+      beforeSeq = oldestSeq
+      if (Number.isFinite(page?.cursor)) cursor = page.cursor
+      else if (cursor === null && newestSeq !== null) cursor = newestSeq
+    }
+    return extractPresentedFiles(collected, afterSeq)
+  }
+
+  async #resolveTurnFile(rawPath, basePath) {
+    if (typeof rawPath !== 'string' || rawPath.trim() === '') return null
+    const clean = rawPath.trim()
+    const variants = new Set([clean, clean.replace(/#L\d+(?:-L\d+)?$/i, '')])
+    for (const value of [...variants]) {
+      try {
+        const decoded = decodeURIComponent(value)
+        variants.add(decoded)
+        variants.add(decoded.replace(/#L\d+(?:-L\d+)?$/i, ''))
+      } catch {
+        // A literal percent sign is a valid file name; keep the original path.
+      }
+    }
+    for (const variant of variants) {
+      if (variant === '') continue
+      const candidate = nodePath.resolve(basePath || process.cwd(), variant)
+      try {
+        const info = await stat(candidate)
+        if (info.isFile()) return candidate
+      } catch {
+        // Try the next spelling (decoded, line-suffix removed, etc.).
+      }
+    }
+    return null
+  }
+
+  async #sendTurnFiles(chat, sessionId, records, afterSeq, throughSeq) {
+    if (typeof this.sendDocument !== 'function') return
+    let presented = []
+    try {
+      presented = await this.#collectPresentedFiles(sessionId, afterSeq, throughSeq)
+    } catch (error) {
+      this.log('warn', `读取交付文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+    }
+    const candidates = presented.map(file => ({ ...file, required: true }))
+    for (const target of extractAssistantFileLinks(records)) {
+      candidates.push({ path: target, description: '', required: false })
+    }
+    if (candidates.length === 0) return
+
+    const workspace = this.#currentWorkspace(chat)
+    const basePath = workspace ? this.#workspacePath(workspace) : null
+    const notices = []
+    const unique = new Map()
+    for (const candidate of candidates) {
+      const resolved = await this.#resolveTurnFile(candidate.path, basePath)
+      if (!resolved) {
+        if (candidate.required) {
+          notices.push(`「${formatDisplayText(nodePath.basename(candidate.path) || candidate.path, 80, '文件')}」不存在或不是普通文件`)
+        }
+        continue
+      }
+      const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+      const existing = unique.get(key)
+      if (!existing) {
+        unique.set(key, { filePath: resolved, description: candidate.description || '' })
+      } else if (candidate.description) {
+        existing.description = candidate.description
+      }
+    }
+
+    const files = [...unique.values()]
+    if (files.length > MAX_TURN_FILES) {
+      notices.push(`超过单轮发送上限，另有 ${files.length - MAX_TURN_FILES} 个文件未发送`)
+    }
+    for (const file of files.slice(0, MAX_TURN_FILES)) {
+      const filename = nodePath.basename(file.filePath)
+      const displayName = formatDisplayText(filename, 80, '文件')
+      try {
+        const info = await stat(file.filePath)
+        if (!info.isFile()) {
+          notices.push(`「${displayName}」不是普通文件`)
+          continue
+        }
+        if (info.size > MAX_TELEGRAM_DOCUMENT_BYTES) {
+          notices.push(`「${displayName}」超过 Telegram 的 50 MB 上限`)
+          continue
+        }
+        const data = await readFile(file.filePath)
+        if (data.length > MAX_TELEGRAM_DOCUMENT_BYTES) {
+          notices.push(`「${displayName}」超过 Telegram 的 50 MB 上限`)
+          continue
+        }
+        await this.sendDocument(chat, { filename, data }, file.description || '', this.signal)
+      } catch (error) {
+        this.log('warn', `发送对话文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+        notices.push(`「${displayName}」发送失败`)
+      }
+    }
+    if (notices.length > 0) {
+      const lines = ['⚠️ 文件未全部发送：', ...notices.slice(0, MAX_TURN_FILE_NOTICES).map(item => `• ${item}`)]
+      if (notices.length > MAX_TURN_FILE_NOTICES) lines.push(`…另有 ${notices.length - MAX_TURN_FILE_NOTICES} 条提示。`)
+      lines.push('请在 DSH 中查看文件。')
+      await this.#safeSend(chat, lines.join('\n'))
+    }
+  }
+
   #requestSignal(timeoutMs) {
     const timeout = AbortSignal.timeout(timeoutMs)
     return typeof AbortSignal.any === 'function' ? AbortSignal.any([this.signal, timeout]) : timeout
@@ -955,6 +1100,12 @@ export class TelegramBridge {
           await this.#safeSend(chat, '对话已完成本轮处理，但没有返回可发送的文本内容。')
         }
         await this.#refreshBindingTitle(chat, sessionId)
+        try {
+          await this.#sendTurnFiles(chat, sessionId, records, afterSeq, waited?.state?.cursor)
+        } catch (error) {
+          this.log('warn', `发送本轮文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+          await this.#safeSend(chat, '⚠️ 本轮文件发送失败，请在 DSH 中查看。')
+        }
         this.#invalidateRecent(chat)
         return
       }

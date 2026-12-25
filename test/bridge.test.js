@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { extractAssistantText } from '../core.js'
 import { TelegramBridge } from '../bridge.js'
@@ -142,6 +145,7 @@ class FakeDsh {
 
 function makeHarness(dsh = new FakeDsh(), options = {}) {
   const sent = []
+  const documents = []
   let changes = 0
   const controller = new AbortController()
   const bridge = new TelegramBridge({
@@ -150,12 +154,21 @@ function makeHarness(dsh = new FakeDsh(), options = {}) {
     sendText: async (chatId, text, extra, options) => {
       sent.push({ chatId, text, extra, options })
     },
+    sendDocument: options.sendDocument ?? (async (chatId, file, caption, signal) => {
+      documents.push({
+        chatId,
+        filename: file.filename,
+        content: Buffer.from(file.data).toString('utf8'),
+        caption,
+        signal,
+      })
+    }),
     onChange: () => { changes += 1 },
     log: () => {},
     signal: controller.signal,
     queueLimit: options.queueLimit ?? 12,
   })
-  return { dsh, bridge, sent, changes: () => changes, controller }
+  return { dsh, bridge, sent, documents, changes: () => changes, controller }
 }
 
 test('selecting a workspace and conversation from Telegram continues that DSH conversation', async () => {
@@ -518,4 +531,97 @@ test('a failed recent read is reported and keeps the last readable exchange', as
   await fresh.bridge.handleMessage('42', '/workspace 1')
   await fresh.bridge.handleMessage('42', '/use 2')
   assert.match(fresh.sent.at(-1).text, /【最近对话】\n暂时无法读取最近对话。/)
+})
+
+test('completed prompt sends presented and linked local files once as documents', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh telegram files '))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const reportPath = path.join(dir, '最终 报告.txt')
+  const attachmentPath = path.join(dir, '附带 附件.txt')
+  await writeFile(reportPath, '报告内容')
+  await writeFile(attachmentPath, '附件内容')
+
+  const h = makeHarness()
+  h.dsh.recentRecords = [
+    eventRecord('deliverables/presented', 16, {
+      turn: 1,
+      files: [{ path: reportPath, description: '最终报告说明' }],
+    }),
+  ]
+  h.dsh.waitImpl = async request => {
+    const seq = (h.dsh.seqBySession.get(request.sessionId) ?? 0) + 1
+    h.dsh.seqBySession.set(request.sessionId, seq)
+    const text = [
+      '文件已准备好。',
+      `[报告](<${reportPath}>)`,
+      `[附件](<${attachmentPath}>)`,
+      `重复 [报告](<${reportPath}>)`,
+    ].join('\n')
+    return {
+      reason: 'idle',
+      state: { cursor: seq },
+      output: {
+        records: [{
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq,
+            data: { message: { content: [{ type: 'text', text }] } },
+          },
+        }],
+      },
+    }
+  }
+
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '请准备这两个文件')
+  await waitFor(() => h.documents.length === 2, 'presented and linked files were not sent as documents')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+
+  assert.equal(h.documents.length, 2)
+  assert.deepEqual(h.documents.map(document => document.filename), ['最终 报告.txt', '附带 附件.txt'])
+  assert.deepEqual(h.documents.map(document => document.content), ['报告内容', '附件内容'])
+  assert.deepEqual(h.documents.map(document => document.caption), ['最终报告说明', ''])
+  assert.equal(h.documents.every(document => document.chatId === '42'), true)
+})
+
+test('missing presented files are reported without blocking the reply', async () => {
+  const missing = path.join(os.tmpdir(), `缺失的文件-${process.pid}-${Date.now()}.txt`)
+  const h = makeHarness()
+  h.dsh.recentRecords = [
+    eventRecord('deliverables/presented', 16, {
+      files: [{ path: missing, description: '缺失的文件' }],
+    }),
+  ]
+  h.dsh.waitImpl = async request => {
+    const seq = (h.dsh.seqBySession.get(request.sessionId) ?? 0) + 1
+    h.dsh.seqBySession.set(request.sessionId, seq)
+    return {
+      reason: 'idle',
+      state: { cursor: seq },
+      output: {
+        records: [{
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq,
+            data: { message: { content: [{ type: 'text', text: '任务完成' }] } },
+          },
+        }],
+      },
+    }
+  }
+
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  await h.bridge.handleMessage('42', '处理文件')
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+
+  assert.equal(h.documents.length, 0)
+  assert.ok(h.sent.some(message => message.text === '任务完成'))
+  const notice = h.sent.find(message => message.text.includes('⚠️ 文件未全部发送'))
+  assert.ok(notice)
+  assert.match(notice.text, /缺失的文件[^\n]*\.txt/)
+  assert.match(notice.text, /不存在或不是普通文件/)
 })

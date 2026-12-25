@@ -5,6 +5,8 @@ import {
   TelegramApiError,
   createTelegramApi,
   extractAssistantText,
+  extractAssistantFileLinks,
+  extractPresentedFiles,
   extractRecentConversation,
   formatDisplayText,
   formatTelegramMarkdown,
@@ -189,6 +191,65 @@ test('recent conversation keeps the latest user prompt when assistant progress f
   )
 })
 
+test('presented file events are limited to the current turn and sorted', () => {
+  const event = (seq, files) => ({
+    type: 'event',
+    event: { type: 'deliverables/presented', seq, time: seq * 1000, data: { files } },
+  })
+  const records = [
+    event(30, [{ path: ' C:\\out\\last.docx ', description: '最后的文件' }]),
+    event(10, [{ path: 'C:\\out\\old.txt' }]),
+    event(20, [{ path: '/tmp/new.txt', description: 'line one\nline two' }, { path: '' }]),
+    { type: 'event', event: { type: 'tool/result', seq: 25, data: {} } },
+  ]
+  assert.deepEqual(extractPresentedFiles(records, 15), [
+    { path: '/tmp/new.txt', description: 'line one line two' },
+    { path: 'C:\\out\\last.docx', description: '最后的文件' },
+  ])
+  assert.equal(extractPresentedFiles(records)[0].path, 'C:\\out\\old.txt')
+  assert.deepEqual(extractPresentedFiles(null), [])
+})
+
+test('assistant file links select local targets and skip code examples', () => {
+  const message = (seq, content) => ({
+    type: 'event',
+    event: { type: 'assistant/message', seq, data: { message: { content } } },
+  })
+  const text = [
+    '已完成。',
+    '[报告](<C:\\out\\最终 报告.docx>)',
+    '![预览](<C:/out/preview.png>)',
+    '[说明](file:///tmp/notes.md#L10-L20)',
+    '[片段](<C:\\out\\line.js#L24-L30>)',
+    '[带斜杠的链接](</E:/out/slash.txt>)',
+    '[网页](https://example.com/file.pdf)',
+    '[相对](notes.md)',
+    '`[内联示例](C:/skip.txt)`',
+    '```md',
+    '[代码块示例](C:/skip-too.txt)',
+    '```',
+    '<C:\\out\\auto.txt>',
+    '重复 [报告](<C:\\out\\最终 报告.docx>)',
+  ].join('\n')
+  const records = [
+    message(5, [
+      { type: 'reasoning', text: '[隐藏](C:/hidden.txt)' },
+      { type: 'text', text },
+    ]),
+    message(3, [{ type: 'text', text: '早期附件 [旧附件](<C:/out/older.txt>)' }]),
+  ]
+  assert.deepEqual(extractAssistantFileLinks(records), [
+    'C:/out/older.txt',
+    'C:\\out\\最终 报告.docx',
+    'C:/out/preview.png',
+    '/tmp/notes.md',
+    'C:\\out\\line.js',
+    'E:/out/slash.txt',
+    'C:\\out\\auto.txt',
+  ])
+  assert.deepEqual(extractAssistantFileLinks(null), [])
+})
+
 test('long assistant replies split below Telegram limits and report truncation', () => {
   const { chunks, truncated } = splitMessageText('a'.repeat(25) + '\n' + 'b'.repeat(25), 20, 3)
   assert.equal(truncated, false)
@@ -358,6 +419,36 @@ test('Bot API calls shape the polling and send payloads without exposing the tok
     scope: { type: 'all_private_chats' },
     language_code: 'en',
   })
+})
+
+test('sendDocument uploads multipart form fields, filename, caption, and bytes', async () => {
+  const calls = []
+  const token = '123456:secretTOKEN'
+  const api = createTelegramApi(token, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 8, date: 1700000009 } }) }
+    },
+  })
+  const result = await api.sendDocument('42', {
+    filename: '最终 报告 "\r\nX-Test: 1.docx',
+    data: Buffer.from('file-bytes'),
+  }, '交付说明\n第二行')
+  assert.equal(result.message_id, 8)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].url, /\/sendDocument$/)
+  const contentType = calls[0].init.headers['content-type']
+  assert.match(contentType, /^multipart\/form-data; boundary=----dsh-telegram-/)
+  assert.ok(Buffer.isBuffer(calls[0].init.body))
+  const boundary = contentType.slice(contentType.indexOf('boundary=') + 'boundary='.length)
+  const body = calls[0].init.body.toString('utf8')
+  assert.match(body, /name="chat_id"\r\n\r\n42\r\n/)
+  assert.match(body, /name="caption"\r\n\r\n交付说明\n第二行\r\n/)
+  assert.match(body, /name="document"; filename="最终 报告 _X-Test: 1\.docx"\r\n/)
+  assert.match(body, /Content-Type: application\/octet-stream\r\n\r\nfile-bytes\r\n/)
+  assert.ok(body.endsWith(`\r\n--${boundary}--\r\n`))
+  assert.equal(body.includes('secretTOKEN'), false)
+  assert.equal(body.includes('\r\nX-Test:'), false)
 })
 
 test('Telegram errors are safe, actionable, and never quote the token', async () => {

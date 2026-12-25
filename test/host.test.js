@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -49,11 +49,19 @@ function createTelegramFetch() {
   }
 
   async function fetchImpl(url, init = {}) {
-    const found = /\/bot([^/]+)\/(getMe|getUpdates|sendMessage|answerCallbackQuery|setMyCommands)$/.exec(url)
+    const found = /\/bot([^/]+)\/(getMe|getUpdates|sendMessage|sendDocument|answerCallbackQuery|setMyCommands)$/.exec(url)
     assert.ok(found, `unexpected Telegram URL: ${url}`)
     const [, token, method] = found
-    const payload = JSON.parse(init.body || '{}')
-    const call = { token, method, payload, signal: init.signal }
+    const multipart = Buffer.isBuffer(init.body)
+    const payload = multipart ? null : JSON.parse(init.body || '{}')
+    const call = {
+      token,
+      method,
+      payload,
+      signal: init.signal,
+      headers: init.headers,
+      body: multipart ? init.body : null,
+    }
     state.calls.push(call)
 
     if (method === 'getMe') {
@@ -106,6 +114,16 @@ function createTelegramFetch() {
       return jsonResponse(200, {
         ok: true,
         result: { message_id: state.nextMessageId++, date: Math.floor(Date.now() / 1000) },
+      })
+    }
+    if (method === 'sendDocument') {
+      return jsonResponse(200, {
+        ok: true,
+        result: {
+          message_id: state.nextMessageId++,
+          date: Math.floor(Date.now() / 1000),
+          document: { file_name: 'test-file' },
+        },
       })
     }
     if (method === 'answerCallbackQuery') return jsonResponse(200, { ok: true, result: true })
@@ -542,6 +560,8 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
     blank: false,
     projections: { values: { title: 'Existing task' } },
   }
+  const deliveredFile = path.join(home, '交付文件.txt')
+  await writeFile(deliveredFile, 'delivered file contents')
   const dshState = { prompts: [], seq: 10 }
   const dshServices = {
     agents: { get: () => undefined },
@@ -584,6 +604,18 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
                 seq: 2,
                 time: 2000,
                 data: { message: { content: [{ type: 'text', text: '之前的回答' }] } },
+              },
+            },
+            {
+              type: 'event',
+              event: {
+                type: 'deliverables/presented',
+                seq: 13,
+                time: 3000,
+                data: {
+                  turn: 1,
+                  files: [{ path: deliveredFile, description: '交付文件说明' }],
+                },
               },
             },
           ],
@@ -702,6 +734,20 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
   assert.equal(dshState.prompts.length, 1)
   assert.equal(dshState.prompts[0].sessionId, 's-a')
   assert.deepEqual(dshState.prompts[0].content, [{ type: 'text', text: 'continue host task' }])
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.token === TOKEN && call.method === 'sendDocument'), 'presented file was not uploaded to Telegram')
+  const documentCall = telegram.state.calls.find(call =>
+    call.token === TOKEN && call.method === 'sendDocument')
+  assert.match(documentCall.headers['content-type'], /^multipart\/form-data; boundary=----dsh-telegram-/)
+  const multipart = documentCall.body.toString('utf8')
+  assert.match(multipart, /name="chat_id"\r\n\r\n42\r\n/)
+  assert.match(multipart, /name="caption"\r\n\r\n交付文件说明\r\n/)
+  assert.match(multipart, /name="document"; filename="交付文件\.txt"\r\n/)
+  assert.match(multipart, /delivered file contents/)
+  await waitFor(async () => {
+    const state = await readState(harness.routes)
+    return state.messages.some(message => message.direction === 'out' && message.text.includes('📎 交付文件.txt'))
+  }, 'uploaded document was not recorded in local Telegram history')
   await waitFor(async () => {
     const raw = await readFile(path.join(home, 'telegram-bot', 'state.json'), 'utf8').catch(() => '')
     return raw.includes('"s-a"')

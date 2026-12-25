@@ -5,7 +5,11 @@
  * behaviour can be tested with plain Node.js.
  */
 
+import { randomBytes } from 'node:crypto';
+
 export const MAX_MESSAGE_LENGTH = 4096;
+export const MAX_TELEGRAM_DOCUMENT_BYTES = 50_000_000;
+export const MAX_TELEGRAM_CAPTION_LENGTH = 1024;
 export const TELEGRAM_BOT_API = 'https://api.telegram.org';
 export const TELEGRAM_PRIVATE_CHAT_SCOPE = Object.freeze({ type: 'all_private_chats' });
 
@@ -560,6 +564,164 @@ export function extractRecentConversation(records, options = {}) {
   }))
 }
 
+/**
+ * Extract files the assistant explicitly declared with `present`, limited to
+ * events after the submitted prompt.
+ */
+export function extractPresentedFiles(records, afterSeq = -1) {
+  if (!Array.isArray(records)) return []
+  const threshold = Number(afterSeq)
+  const minSeq = Number.isFinite(threshold) ? threshold : -1
+  const entries = []
+  for (const record of records) {
+    const event = record?.type === 'event' ? record.event : record?.event ?? record
+    if (event?.type !== 'deliverables/presented') continue
+    const seq = Number(event.seq)
+    if (Number.isFinite(seq) && seq <= minSeq) continue
+    const files = event?.data?.files
+    if (!Array.isArray(files)) continue
+    for (const file of files) {
+      if (typeof file?.path !== 'string' || file.path.trim() === '') continue
+      entries.push({
+        seq: Number.isFinite(seq) ? seq : 0,
+        order: entries.length,
+        path: file.path.trim(),
+        description: formatDisplayText(file.description, 500, ''),
+      })
+    }
+  }
+  entries.sort((left, right) => left.seq - right.seq || left.order - right.order)
+  return entries.map(({ path, description }) => ({ path, description }))
+}
+
+function localFileLinkTarget(rawTarget) {
+  let target = typeof rawTarget === 'string' ? rawTarget.trim() : ''
+  if (target === '') return null
+  if (/^file:\/\//i.test(target)) {
+    try {
+      const url = new URL(target)
+      if (url.protocol !== 'file:') return null
+      target = decodeURIComponent(url.pathname)
+      if (/^\/[A-Za-z]:\//.test(target)) target = target.slice(1)
+      else if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
+        target = `\\\\${url.hostname}${target.replace(/\//g, '\\')}`
+      }
+    } catch {
+      return null
+    }
+  } else if (!/^(?:[A-Za-z]:[\\/]|\\\\|\/(?!\/))/.test(target)) {
+    return null
+  }
+  target = target.replace(/#L\d+(?:-L\d+)?$/i, '')
+  if (/^\/[A-Za-z]:[\\/]/.test(target)) target = target.slice(1)
+  return target === '' ? null : target
+}
+
+function localFileLinksInText(text) {
+  const targets = []
+  let fence = null
+  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+    if (fence) {
+      const trimmed = line.trim()
+      if (trimmed.length >= fence.length && trimmed === fence[0].repeat(trimmed.length)) {
+        if (trimmed[0] === fence[0] && trimmed.length >= fence.length) fence = null
+      }
+      continue
+    }
+    const opening = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
+    if (opening) {
+      fence = opening[1]
+      continue
+    }
+    let cursor = 0
+    while (cursor < line.length) {
+      const character = line[cursor]
+      if (character === '\\') {
+        cursor += 2
+        continue
+      }
+      if (character === '`') {
+        let runLength = 1
+        while (line[cursor + runLength] === '`') runLength += 1
+        let search = cursor + runLength
+        let closed = -1
+        while (search < line.length) {
+          if (line[search] !== '`') {
+            search += 1
+            continue
+          }
+          let closeLength = 1
+          while (line[search + closeLength] === '`') closeLength += 1
+          if (closeLength === runLength) {
+            closed = search + closeLength
+            break
+          }
+          search += closeLength
+        }
+        cursor = closed === -1 ? cursor + runLength : closed
+        continue
+      }
+      let start = -1
+      if (character === '[') start = cursor
+      else if (character === '!' && line[cursor + 1] === '[') start = cursor + 1
+      else if (character === '<') {
+        const end = line.indexOf('>', cursor + 1)
+        if (end !== -1) {
+          const target = localFileLinkTarget(line.slice(cursor + 1, end))
+          if (target) {
+            targets.push(target)
+            cursor = end + 1
+            continue
+          }
+        }
+      }
+      if (start !== -1) {
+        const link = parseTelegramLink(line, start)
+        if (link) {
+          const target = localFileLinkTarget(link.url)
+          if (target) targets.push(target)
+          cursor = link.end
+          continue
+        }
+      }
+      cursor += 1
+    }
+  }
+  return targets
+}
+
+/**
+ * Extract local files explicitly linked from assistant text. Links inside
+ * inline or fenced code are ignored because those are examples, not output.
+ */
+export function extractAssistantFileLinks(records) {
+  if (!Array.isArray(records)) return []
+  const seenEvents = new Set()
+  const events = []
+  for (const record of records) {
+    const event = record?.type === 'event' ? record.event : record?.event ?? record
+    if (event?.type !== 'assistant/message' || seenEvents.has(event.seq)) continue
+    seenEvents.add(event.seq)
+    events.push(event)
+  }
+  events.sort((left, right) => Number(left.seq) - Number(right.seq))
+  const seenTargets = new Set()
+  const targets = []
+  for (const event of events) {
+    const content = event?.data?.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      for (const target of localFileLinksInText(block.text)) {
+        if (seenTargets.has(target)) continue
+        seenTargets.add(target)
+        targets.push(target)
+      }
+    }
+  }
+  return targets
+}
+
 export function splitMessageText(text, maxLength = 3900, maxChunks = 4) {
   const source = typeof text === 'string' ? text : ''
   if (source === '') return { chunks: [], truncated: false }
@@ -600,6 +762,38 @@ function publicTelegramError(code, description, retryAfter, token) {
   return new TelegramApiError(`Telegram API 请求失败${code ? `（${code}）` : ''}${safeDescription ? `：${safeDescription}` : '。'}`, { code })
 }
 
+function telegramCaption(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.replace(/\r\n?/g, '\n').trim()
+  if (text.length <= MAX_TELEGRAM_CAPTION_LENGTH) return text
+  let clipped = text.slice(0, MAX_TELEGRAM_CAPTION_LENGTH - 1).trimEnd()
+  const last = clipped.charCodeAt(clipped.length - 1)
+  if (last >= 0xD800 && last <= 0xDBFF) clipped = clipped.slice(0, -1).trimEnd()
+  return `${clipped}…`
+}
+
+function telegramDocumentForm(chatId, filename, data, caption) {
+  const boundary = `----dsh-telegram-${randomBytes(12).toString('hex')}`
+  const chunks = []
+  const add = value => {
+    chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8'))
+  }
+  const field = (name, value) => {
+    add(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n`)
+    add(value)
+    add('\r\n')
+  }
+  field('chat_id', String(chatId))
+  if (caption !== '') field('caption', caption)
+  add(`--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`)
+  add(data)
+  add(`\r\n--${boundary}--\r\n`)
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat(chunks),
+  }
+}
+
 /**
  * Create a small Bot API client that never includes the token in an error.
  * @param {string} token
@@ -609,7 +803,7 @@ export function createTelegramApi(token, options = {}) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   if (typeof fetchImpl !== 'function') throw new Error('当前环境不支持 fetch。')
 
-  async function call(method, payload, signal, timeoutMs) {
+  async function call(method, payload, signal, timeoutMs, multipart = null) {
     if (!token || typeof token !== 'string') {
       throw new TelegramApiError('未配置 Bot Token。', { code: 0 })
     }
@@ -629,8 +823,8 @@ export function createTelegramApi(token, options = {}) {
     try {
       response = await fetchImpl(`${TELEGRAM_BOT_API}/bot${token}/${method}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload ?? {}),
+        headers: { 'content-type': multipart?.contentType ?? 'application/json' },
+        body: multipart?.body ?? JSON.stringify(payload ?? {}),
         signal: controller.signal,
       })
       data = await response.json().catch(() => null)
@@ -669,6 +863,21 @@ export function createTelegramApi(token, options = {}) {
         link_preview_options: { is_disabled: true },
         ...extra,
       }, signal, 20000)
+    },
+    sendDocument(chatId, file, caption = '', signal = undefined) {
+      if (!file || typeof file.filename !== 'string' || file.data === undefined || file.data === null) {
+        throw new TelegramApiError('文件内容无效。', { code: 0 })
+      }
+      const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data)
+      if (data.length > MAX_TELEGRAM_DOCUMENT_BYTES) {
+        throw new TelegramApiError('文件超过 Telegram 的 50 MB 上限，无法发送。', { code: 0 })
+      }
+      const filename = cleanText(
+        file.filename.replace(/[\r\n"\\/]+/g, '_').trim() || 'file',
+        160,
+      )
+      const multipart = telegramDocumentForm(chatId, filename, data, telegramCaption(caption))
+      return call('sendDocument', null, signal, 180000, multipart)
     },
     answerCallbackQuery(callbackQueryId, signal, text) {
       return call('answerCallbackQuery', {
