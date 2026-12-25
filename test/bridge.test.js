@@ -411,9 +411,9 @@ test('context summaries show recent human and assistant text without injected or
   await h.bridge.handleMessage('42', '/use 2')
   let text = h.sent.at(-1).text
   assert.match(text, /【最近对话】/)
-  assert.match(text, /你：请继续修复/)
-  assert.match(text, /助手：我先检查一下。/)
-  assert.match(text, /助手：修复已经完成。/)
+  assert.match(text, /你 · [^\n]+\n请继续修复/)
+  assert.match(text, /助手 · [^\n]+\n我先检查一下。/)
+  assert.match(text, /助手 · [^\n]+\n修复已经完成。/)
   assert.doesNotMatch(text, /injected context|hidden thought|tool-call/)
   let recent = h.bridge.snapshot('42').recent
   assert.equal(recent.loading, false)
@@ -438,8 +438,8 @@ test('context summaries show recent human and assistant text without injected or
   await h.bridge.handleMessage('42', '/current')
   text = h.sent.at(-1).text
   assert.match(text, /【最近对话】/)
-  assert.match(text, /你：再检查一遍/)
-  assert.match(text, /助手：已经检查完毕。/)
+  assert.match(text, /你 · [^\n]+\n再检查一遍/)
+  assert.match(text, /助手 · [^\n]+\n已经检查完毕。/)
   assert.doesNotMatch(text, /请继续修复/)
   recent = h.bridge.snapshot('42').recent
   assert.deepEqual(recent.messages.map(message => message.text), ['再检查一遍', '已经检查完毕。'])
@@ -507,8 +507,8 @@ test('a failed recent read is reported and keeps the last readable exchange', as
   await h.bridge.handleMessage('42', '/current')
   const text = h.sent.at(-1).text
   assert.match(text, /暂时无法读取最新内容，以下为上次读取的结果/)
-  assert.match(text, /你：已有内容/)
-  assert.match(text, /助手：已有回答/)
+  assert.match(text, /你 · [^\n]+\n已有内容/)
+  assert.match(text, /助手 · [^\n]+\n已有回答/)
   const recent = h.bridge.snapshot('42').recent
   assert.equal(recent.error, true)
   assert.equal(recent.messages.length, 2)

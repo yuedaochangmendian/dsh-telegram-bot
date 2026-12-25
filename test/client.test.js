@@ -166,7 +166,7 @@ test('selected context lists the latest real user and assistant messages', () =>
   const snapshot = connectedSnapshot(true)
   snapshot.bridge.recent = {
     messages: [
-      { role: 'user', text: '最近的问题', at: 1000 },
+      { role: 'user', text: '最近的问题\n第二行', at: 1000 },
       { role: 'assistant', text: '最近的回答', at: 2000 },
     ],
     loading: false,
@@ -186,6 +186,16 @@ test('selected context lists the latest real user and assistant messages', () =>
   assert.match(items[1].props.className, /\btg-recent-item-assistant\b/)
   assert.match(text(items[1]), /助手/)
   assert.match(text(items[1]), /最近的回答/)
+  const userBubble = byClass(items[0], 'tg-recent-bubble')[0]
+  assert.equal(userBubble.children[0], '最近的问题\n第二行')
+  const userTimes = descendants(items[0], node => node.type === 'time')
+  assert.equal(userTimes.length, 1)
+  assert.equal(userTimes[0].props.dateTime, '1970-01-01T00:00:01.000Z')
+  assert.ok(text(userTimes[0]).length > 0)
+  const styles = tree.children.find(child => child.type === 'style').children[0]
+  assert.match(styles, /\.tg-recent-bubble\s*\{[^}]*white-space:\s*pre-wrap;/s)
+  assert.match(styles, /\.tg-recent-item-user\s*\{[^}]*align-items:\s*flex-end;/s)
+  assert.match(styles, /\.tg-recent-item-assistant\s*\{[^}]*align-items:\s*flex-start;/s)
 })
 
 test('recent conversation card explains loading, empty, stale, and error states', () => {

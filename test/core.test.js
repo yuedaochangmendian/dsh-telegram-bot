@@ -135,7 +135,7 @@ test('recent conversation keeps only real human and assistant text in chronologi
   assert.deepEqual(all, [
     { role: 'user', text: '第一个问题', at: 2000 },
     { role: 'assistant', text: '第一段回答', at: 3000 },
-    { role: 'user', text: '第二个问题 带换行', at: 5000 },
+    { role: 'user', text: '第二个问题\n带换行', at: 5000 },
     { role: 'assistant', text: 'a'.repeat(30), at: 6000 },
   ])
   assert.equal(JSON.stringify(all).includes('system-reminder'), false)
@@ -143,10 +143,33 @@ test('recent conversation keeps only real human and assistant text in chronologi
   assert.equal(JSON.stringify(all).includes('hidden tool'), false)
   assert.equal(JSON.stringify(all).includes('hidden time'), false)
   assert.deepEqual(extractRecentConversation(records, { limit: 2, maxChars: 20 }), [
-    { role: 'user', text: '第二个问题 带换行', at: 5000 },
+    { role: 'user', text: '第二个问题\n带换行', at: 5000 },
     { role: 'assistant', text: `${'a'.repeat(19)}…`, at: 6000 },
   ])
   assert.deepEqual(extractRecentConversation(null), [])
+})
+
+test('recent conversation excerpts keep paragraphs, lists, and line breaks', () => {
+  const event = (seq, role, text) => ({
+    type: 'event',
+    event: role === 'user'
+      ? {
+          type: 'user/message', seq, time: seq * 1000,
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text }] },
+        }
+      : {
+          type: 'assistant/message', seq, time: seq * 1000,
+          data: { message: { content: [{ type: 'text', text }] } },
+        },
+  })
+  const extracted = extractRecentConversation([
+    event(1, 'user', '\n第一行  \n\n\n- 第二行\n- 第三行   '),
+    event(2, 'assistant', `前言\n\n1. 第一项\n2. 第二项 ${'x'.repeat(60)}`),
+  ], { limit: 2, maxChars: 60 })
+  assert.equal(extracted[0].text, '第一行\n\n- 第二行\n- 第三行')
+  assert.equal(extracted[1].text.startsWith('前言\n\n1. 第一项\n2. 第二项'), true)
+  assert.equal(extracted[1].text.endsWith('…'), true)
+  assert.equal(Array.from(extracted[1].text).length, 60)
 })
 
 test('recent conversation keeps the latest user prompt when assistant progress fills the window', () => {

@@ -596,10 +596,12 @@ window.__ModuleLoader__.load({
 }
 .tg-recent-conversation {
   margin-top: 10px;
-  padding: 11px 13px 12px;
+  padding: 12px 14px 14px;
   border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 10px;
-  background: var(--dsw-alias-bg-base);
+  border-radius: 12px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-brand-primary) 4%, transparent), transparent 70%),
+    var(--dsw-alias-bg-base);
 }
 .tg-recent-head {
   display: flex;
@@ -612,6 +614,7 @@ window.__ModuleLoader__.load({
   font-size: 11px;
   font-weight: 650;
   line-height: 1.35;
+  letter-spacing: .02em;
 }
 .tg-recent-note {
   margin: 6px 0 0;
@@ -622,42 +625,77 @@ window.__ModuleLoader__.load({
 .tg-recent-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  margin: 8px 0 0;
+  gap: 12px;
+  margin: 10px 0 0;
   padding: 0;
   list-style: none;
 }
 .tg-recent-item {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   min-width: 0;
+  max-width: 100%;
 }
+.tg-recent-item-assistant { align-items: flex-start; }
+.tg-recent-item-user { align-items: flex-end; }
+.tg-recent-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 3px;
+}
+.tg-recent-item-user .tg-recent-meta { flex-direction: row-reverse; }
 .tg-recent-role {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 38px;
-  padding: 1px 7px;
+  min-height: 20px;
+  padding: 1px 8px;
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 999px;
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
   font-weight: 650;
-  line-height: 1.6;
+  line-height: 1.35;
   white-space: nowrap;
 }
 .tg-recent-item-user .tg-recent-role {
   border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, var(--dsw-alias-bg-base));
   color: var(--dsw-alias-brand-primary);
 }
-.tg-recent-text {
+.tg-recent-time {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tg-recent-bubble {
+  max-width: min(88%, 720px);
+  padding: 8px 11px 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.65;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
+  word-break: break-word;
+  box-shadow: 0 1px 1px color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+}
+.tg-recent-item-assistant .tg-recent-bubble {
+  border-top-left-radius: 4px;
+}
+.tg-recent-item-user .tg-recent-bubble {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 26%, var(--dsw-alias-border-l1));
+  border-top-right-radius: 4px;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, var(--dsw-alias-bg-base));
 }
 .tg-context-strip {
   flex: none;
@@ -1794,14 +1832,29 @@ body[data-ds-dark-theme] .tg-chat-card {
             bridgeRecentNotice ? h('p', { className: 'tg-recent-note' }, bridgeRecentNotice) : null,
             bridgeRecentMessages.length
               ? h('ol', { className: 'tg-recent-list' },
-                  bridgeRecentMessages.map((message, index) => h('li', {
-                    key: `${message.at ?? 'recent'}:${index}`,
-                    className: `tg-recent-item tg-recent-item-${message.role === 'assistant' ? 'assistant' : 'user'}`,
-                  },
-                    h('span', { className: 'tg-recent-role' },
-                      message.role === 'assistant' ? tr('bridgeRecentAssistant') : tr('bridgeRecentUser')),
-                    h('span', { className: 'tg-recent-text' }, message.text),
-                  )),
+                  bridgeRecentMessages.map((message, index) => {
+                    const role = message.role === 'assistant' ? 'assistant' : 'user'
+                    const timestamp = Number(message.at)
+                    const date = Number.isFinite(timestamp) ? new Date(timestamp) : null
+                    const validTime = Boolean(date && !Number.isNaN(date.getTime()))
+                    const when = validTime ? formatMessageWhen(timestamp) : ''
+                    return h('li', {
+                      key: `${message.at ?? 'recent'}:${index}`,
+                      className: `tg-recent-item tg-recent-item-${role}`,
+                    },
+                      h('div', { className: 'tg-recent-meta' },
+                        h('span', { className: 'tg-recent-role' },
+                          role === 'assistant' ? tr('bridgeRecentAssistant') : tr('bridgeRecentUser')),
+                        when
+                          ? h('time', {
+                              className: 'tg-recent-time',
+                              dateTime: date.toISOString(),
+                            }, when)
+                          : null,
+                      ),
+                      h('div', { className: 'tg-recent-bubble' }, message.text),
+                    )
+                  }),
                 )
               : null,
           )

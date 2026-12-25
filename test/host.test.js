@@ -674,8 +674,8 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
   const confirmation = [...telegram.state.calls].reverse().find(call =>
     call.method === 'sendMessage' && call.payload.text?.includes('已选择 DSH 对话'))
   assert.match(confirmation.payload.text, /【最近对话】/)
-  assert.match(confirmation.payload.text, /你：之前的请求/)
-  assert.match(confirmation.payload.text, /助手：之前的回答/)
+  assert.match(confirmation.payload.text, /你 · [^\n]+\n之前的请求/)
+  assert.match(confirmation.payload.text, /助手 · [^\n]+\n之前的回答/)
   const selectedState = await readState(harness.routes)
   assert.deepEqual(selectedState.bridge.recent.messages.map(({ role, text }) => ({ role, text })), [
     { role: 'user', text: '之前的请求' },

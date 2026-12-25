@@ -54,6 +54,26 @@ function parsePositiveIndex(value) {
   return Number.isSafeInteger(number) ? number : null
 }
 
+function recentTimeLabel(value) {
+  const timestamp = Number(value)
+  if (!Number.isFinite(timestamp)) return ''
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ''
+  const now = new Date()
+  const sameYear = date.getFullYear() === now.getFullYear()
+  const sameDay = sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()
+  const options = sameDay
+    ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+    : sameYear
+      ? { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+      : { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+  try {
+    return new Intl.DateTimeFormat('zh-CN', options).format(date)
+  } catch {
+    return date.toLocaleString('zh-CN', options)
+  }
+}
+
 export class TelegramBridge {
   constructor({ ctx, allowedSet, sendText, onChange = () => {}, log = () => {}, signal, queueLimit = 12 }) {
     this.ctx = ctx
@@ -541,11 +561,16 @@ export class TelegramBridge {
     } else {
       if (recent.error) lines.push('暂时无法读取最新内容，以下为上次读取的结果：')
       else if (recent.loading) lines.push('正在刷新，以下为上次读取的结果：')
+      if (recent.error || recent.loading) lines.push('')
       if (messages.length === 0) {
         lines.push('暂无可显示的文本消息。')
       } else {
-        for (const message of messages) {
-          lines.push(`${message.role === 'assistant' ? '助手' : '你'}：${message.text}`)
+        for (const [index, message] of messages.entries()) {
+          if (index > 0) lines.push('')
+          const speaker = message.role === 'assistant' ? '助手' : '你'
+          const when = recentTimeLabel(message.at)
+          lines.push(when ? `${speaker} · ${when}` : speaker)
+          lines.push(typeof message.text === 'string' ? message.text : '')
         }
       }
     }

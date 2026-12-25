@@ -477,6 +477,22 @@ export function extractAssistantText(records) {
   return parts.join('\n\n')
 }
 
+function formatConversationText(value, maxLength) {
+  if (typeof value !== 'string') return ''
+  const text = value
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .split('\n')
+    .map(line => line.replace(/[ \t]+$/g, ''))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (text === '') return ''
+  const characters = Array.from(text)
+  if (characters.length <= maxLength) return text
+  return `${characters.slice(0, Math.max(1, maxLength - 1)).join('').trimEnd()}…`
+}
+
 /**
  * Select the latest human and assistant text messages from DSH history.
  *
@@ -539,7 +555,7 @@ export function extractRecentConversation(records, options = {}) {
   }
   return selected.map(({ role, text, at }) => ({
     role,
-    text: formatDisplayText(text, maxChars),
+    text: formatConversationText(text, maxChars),
     at,
   }))
 }
