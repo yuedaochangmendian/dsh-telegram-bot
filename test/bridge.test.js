@@ -1177,3 +1177,163 @@ test('a failed file download is reported and the queue continues', async () => {
   assert.equal(h.dsh.uploads.length, 0)
   assert.equal(h.dsh.promptCalls.length, 1)
 })
+
+test('incoming file staging shares a global transfer concurrency limit across chats', async () => {
+  const gate = deferred()
+  let active = 0
+  let maximum = 0
+  let uploads = 0
+  const started = []
+  const dsh = new FakeDsh()
+  const uploadStream = dsh.fileUploads.uploadStream
+  dsh.fileUploads.uploadStream = async request => {
+    try {
+      return await uploadStream(request)
+    } finally {
+      uploads += 1
+      active -= 1
+    }
+  }
+  const chats = ['42', '43', '44']
+  const h = makeHarness(dsh, {
+    allowedSet: new Set(chats),
+    downloadFile: async fileId => {
+      started.push(fileId)
+      active += 1
+      maximum = Math.max(maximum, active)
+      await gate.promise
+      return Buffer.from(fileId)
+    },
+  })
+  for (const chat of chats) {
+    await h.bridge.handleMessage(chat, '/workspace 1')
+    await h.bridge.handleMessage(chat, '/use 1')
+  }
+  for (const [index, chat] of chats.entries()) {
+    await h.bridge.handleMessage(chat, '', 'file', {
+      fileId: `concurrent-${index}`,
+      fileName: `concurrent-${index}.txt`,
+      fileSize: 16,
+      mimeType: 'text/plain',
+      mediaKind: 'document',
+    })
+  }
+
+  await waitFor(() => started.length === 2, 'two transfers did not start')
+  await wait(30)
+  assert.deepEqual(started, ['concurrent-0', 'concurrent-1'])
+  assert.equal(maximum, 2)
+  gate.resolve()
+  await waitFor(() => dsh.promptCalls.length === 3 && uploads === 3, 'queued transfer did not finish')
+  assert.deepEqual(started, ['concurrent-0', 'concurrent-1', 'concurrent-2'])
+  assert.equal(maximum, 2)
+  assert.equal(active, 0)
+  assert.equal(h.sent.some(message => message.text.includes('⚠️ 处理失败')), false)
+})
+
+test('outbound turn file uploads obey the shared transfer concurrency limit', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-outbound-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const files = ['one.txt', 'two.txt', 'three.txt']
+  for (const name of files) await writeFile(path.join(dir, name), `content:${name}`)
+  const gate = deferred()
+  const started = []
+  let active = 0
+  let maximum = 0
+  let uploadNumber = 0
+  const dsh = new FakeDsh()
+  dsh.environments.set('env-a', dir)
+  dsh.environments.set('env-b', dir)
+  const fileBySession = new Map([
+    ['s-a1', files[0]],
+    ['s-a2', files[1]],
+    ['s-b1', files[2]],
+  ])
+  dsh.waitImpl = async request => {
+    uploadNumber += 1
+    const seq = (dsh.seqBySession.get(request.sessionId) ?? 0) + uploadNumber
+    dsh.seqBySession.set(request.sessionId, seq)
+    const file = fileBySession.get(request.sessionId)
+    return {
+      reason: 'idle',
+      state: { cursor: seq, running: false, pendingInput: [] },
+      output: {
+        truncated: false,
+        records: [assistantRecord(seq, `已完成：[文件](<${path.join(dir, file)}>)`)],
+      },
+    }
+  }
+  const chats = ['42', '43', '44']
+  const h = makeHarness(dsh, {
+    allowedSet: new Set(chats),
+    sendDocument: async (chatId, file) => {
+      started.push(file.filename)
+      active += 1
+      maximum = Math.max(maximum, active)
+      await gate.promise
+      active -= 1
+    },
+  })
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+  await h.bridge.handleMessage('43', '/workspace 1')
+  await h.bridge.handleMessage('43', '/use 2')
+  await h.bridge.handleMessage('44', '/workspace 2')
+  await h.bridge.handleMessage('44', '/use 1')
+  for (const chat of chats) await h.bridge.handleMessage(chat, '生成文件')
+
+  await waitFor(() => started.length === 2, 'two outbound files did not start')
+  await wait(30)
+  assert.equal(started.length, 2)
+  assert.equal(maximum, 2)
+  gate.resolve()
+  await waitFor(() => started.length === 3, 'third outbound file did not start')
+  await waitFor(() => chats.every(chat => h.bridge.snapshot(chat).active === false), 'outbound runs did not finish')
+  assert.deepEqual([...started].sort(), [...files].sort())
+  assert.equal(maximum, 2)
+  assert.equal(h.dsh.uploads.length, 0)
+})
+
+test('DSH contract fixture: wait output is newest-first and a timeout is reread until idle', async () => {
+  const h = makeHarness()
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+  h.dsh.seqBySession.set('s-a1', 20)
+  const waitRequests = []
+  let waits = 0
+  h.dsh.waitImpl = async request => {
+    waitRequests.push(request)
+    waits += 1
+    if (waits === 1) {
+      return {
+        reason: 'timeout',
+        state: { cursor: 20, active: true, running: true, queue: [], pendingInput: [] },
+        output: { records: [assistantRecord(20, '超时中间态不发送')], truncated: false },
+      }
+    }
+    const records = []
+    for (let seq = 120; seq >= 20; seq -= 1) records.push(assistantRecord(seq, `第${seq}段`))
+    return {
+      reason: 'idle',
+      state: { cursor: 120, active: true, running: false, queue: [], pendingInput: [] },
+      output: {
+        records: records.slice(0, 100),
+        truncated: true,
+      },
+    }
+  }
+
+  await h.bridge.handleMessage('42', '按真实返回形状验证')
+  await waitFor(() => h.sent.some(message => message.text.includes('本轮助手消息超过 100 条')),
+    'truncation notice was not sent')
+  assert.equal(waits, 2)
+  assert.deepEqual(waitRequests, [
+    { sessionId: 's-a1', timeoutMs: 30_000, afterSeq: 19, maxMessages: 100 },
+    { sessionId: 's-a1', timeoutMs: 30_000, afterSeq: 19, maxMessages: 100 },
+  ])
+  assert.equal(h.dsh.promptCalls[0].mode, 'queue')
+  const expected = Array.from({ length: 100 }, (_, index) => `第${index + 21}段`).join('\n\n')
+  assert.ok(h.sent.some(message => message.text === expected))
+  assert.equal(h.sent.some(message => message.text.includes('超时中间态不发送')), false)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+})

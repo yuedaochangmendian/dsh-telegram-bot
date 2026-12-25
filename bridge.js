@@ -9,6 +9,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import nodePath from 'node:path'
+import { ChatQueue } from './chat-queue.js'
+import { Semaphore } from './semaphore.js'
 import {
   MAX_TELEGRAM_DOCUMENT_BYTES,
   MAX_TELEGRAM_DOWNLOAD_BYTES,
@@ -42,6 +44,7 @@ const FILE_UPLOAD_TIMEOUT_MS = 30_000
 const PROMPT_TIMEOUT_MS = 20_000
 const WAIT_OUTPUT_MESSAGES = 100
 const INPUT_REQUIRED_POLL_MS = 500
+const MAX_CONCURRENT_FILE_TRANSFERS = 2
 const INPUT_REQUIRED_NOTICE = '⚠️ 这个对话需要你先在 DSH 中处理确认或问题，机器人无法代你批准。处理后可在这里继续发消息。'
 const INPUT_REQUIRED_STEER_NOTICE = '⚠️ 这个对话需要你先在 DSH 中处理确认或问题，机器人无法代你批准。处理后会继续等待已插队消息的结果。'
 const TRUNCATED_NOTICE = '⚠️ 本轮助手消息超过 100 条，较早内容未转发；请在 DSH 查看完整记录。'
@@ -101,7 +104,18 @@ function recentTimeLabel(value) {
 }
 
 export class TelegramBridge {
-  constructor({ ctx, allowedSet, sendText, sendDocument = null, downloadFile = null, onChange = () => {}, log = () => {}, signal, queueLimit = 12 }) {
+  constructor({
+    ctx,
+    allowedSet,
+    sendText,
+    sendDocument = null,
+    downloadFile = null,
+    onChange = () => {},
+    log = () => {},
+    signal,
+    queueLimit = 12,
+    fileTransfers = new Semaphore(MAX_CONCURRENT_FILE_TRANSFERS),
+  }) {
     this.ctx = ctx
     this.allowedSet = allowedSet
     this.sendText = sendText
@@ -118,6 +132,7 @@ export class TelegramBridge {
     this.queues = new Map()
     this.recentByChat = new Map()
     this.recentRequests = new Map()
+    this.fileTransfers = fileTransfers
   }
 
   importState(value) {
@@ -200,17 +215,14 @@ export class TelegramBridge {
     }
     const recent = sessionId ? this.#recentSnapshot(chat, sessionId) : null
     const queue = this.queues.get(chat)
-    const pending = queue?.items.length ?? 0
-    const active = queue?.running === true
+    const pending = queue?.pending ?? 0
+    const active = queue?.active === true
     return { workspace, session, recent, pending, active, totalPending: pending + (active ? 1 : 0) }
   }
 
   dispose() {
     this.disposed = true
-    for (const queue of this.queues.values()) {
-      queue.items.length = 0
-      queue.admission?.resolve()
-    }
+    for (const queue of this.queues.values()) queue.dispose()
     this.queues.clear()
     this.recentByChat.clear()
     this.recentRequests.clear()
@@ -760,7 +772,12 @@ export class TelegramBridge {
           notices.push(`「${displayName}」超过 Telegram 的 50 MB 上限`)
           continue
         }
-        await this.sendDocument(chat, { filename, path: file.filePath }, file.description || '', this.signal)
+        await this.#withFileTransfer(() => this.sendDocument(
+          chat,
+          { filename, path: file.filePath },
+          file.description || '',
+          this.signal,
+        ))
       } catch (error) {
         this.log('warn', `发送对话文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
         notices.push(`「${displayName}」发送失败`)
@@ -777,6 +794,15 @@ export class TelegramBridge {
   #requestSignal(timeoutMs) {
     const timeout = AbortSignal.timeout(timeoutMs)
     return typeof AbortSignal.any === 'function' ? AbortSignal.any([this.signal, timeout]) : timeout
+  }
+
+  async #withFileTransfer(operation) {
+    const release = await this.fileTransfers.acquire(this.signal)
+    try {
+      return await operation()
+    } finally {
+      release()
+    }
   }
 
   async #summaries() {
@@ -1023,7 +1049,7 @@ export class TelegramBridge {
       this.log('warn', `刷新对话标题失败（${error?.code ?? error?.name ?? 'unknown'}）`)
     }
     const queue = this.queues.get(chat)
-    const pending = (queue?.items.length ?? 0) + (queue?.running ? 1 : 0)
+    const pending = (queue?.pending ?? 0) + (queue?.active ? 1 : 0)
     lines.push(`对话：${formatDisplayText(title, 80)}`, `状态：${running ? '执行中（新消息会立即插队）' : '空闲'}`)
     if (pending > 0) lines.push(`队列：${pending} 条`)
     lines.push('', ...this.#recentConversationLines(await this.refreshRecent(chat, { force: true })))
@@ -1032,58 +1058,39 @@ export class TelegramBridge {
     return lines.join('\n')
   }
 
-  #newQueue() {
-    return {
-      items: [],
-      running: false,
-      activeSessionId: null,
-      finishing: false,
-      admitted: false,
-      admission: null,
-      steering: 0,
-      steerPromises: new Set(),
-      steerEpoch: 0,
-    }
-  }
-
   async #enqueue(chat, item) {
     for (;;) {
       if (this.disposed) return true
       let queue = this.queues.get(chat)
       if (!queue) {
-        queue = this.#newQueue()
+        queue = new ChatQueue()
         this.queues.set(chat, queue)
       }
-      if (queue.running && queue.activeSessionId === item.sessionId && !queue.finishing) {
-        if (!queue.admitted && queue.admission) {
-          await queue.admission.promise
-          continue
-        }
-        if (queue.admitted) {
-          queue.steering += 1
-          const steerPromise = this.#steerPrompt(item)
-          queue.steerPromises.add(steerPromise)
-          this.onChange?.()
-          try {
-            await steerPromise
-          } catch (error) {
-            if (!this.disposed && !this.signal?.aborted) {
-              this.log('warn', `Telegram 插队处理失败（${error?.code ?? error?.name ?? 'unknown'}）`)
-              await this.#safeSend(chat, `⚠️ 插队失败：${this.#friendlyError(error)}`)
-            }
-          } finally {
-            queue.steerPromises.delete(steerPromise)
-            queue.steering = Math.max(0, queue.steering - 1)
-            this.onChange?.()
-          }
-          return true
-        }
+      if (queue.needsAdmission(item.sessionId)) {
+        await queue.awaitAdmission()
+        continue
       }
-      if (queue.items.length >= this.queueLimit) return false
-      queue.items.push(item)
+      if (queue.canSteer(item.sessionId)) {
+        const steerPromise = this.#steerPrompt(item)
+        queue.beginSteer(steerPromise)
+        this.onChange?.()
+        try {
+          await steerPromise
+        } catch (error) {
+          if (!this.disposed && !this.signal?.aborted) {
+            this.log('warn', `Telegram 插队处理失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+            await this.#safeSend(chat, `⚠️ 插队失败：${this.#friendlyError(error)}`)
+          }
+        } finally {
+          queue.endSteer(steerPromise)
+          this.onChange?.()
+        }
+        return true
+      }
+      if (!queue.enqueue(item, this.queueLimit)) return false
       this.onChange?.()
-      if (!queue.running) {
-        queue.running = true
+      if (!queue.active) {
+        queue.start()
         void this.#drain(chat)
       }
       return true
@@ -1092,8 +1099,7 @@ export class TelegramBridge {
 
   #clearPending(chat) {
     const queue = this.queues.get(chat)
-    if (!queue || queue.items.length === 0) return false
-    queue.items.length = 0
+    if (!queue?.clearPending()) return false
     this.onChange?.()
     return true
   }
@@ -1102,15 +1108,10 @@ export class TelegramBridge {
     const queue = this.queues.get(chat)
     if (!queue) return
     try {
-      while (queue.items.length > 0 && !this.disposed) {
-        const item = queue.items.shift()
-        if (this.disposed) break
-        let resolveAdmission
-        const admissionPromise = new Promise(resolve => { resolveAdmission = resolve })
-        queue.admission = { promise: admissionPromise, resolve: resolveAdmission }
-        queue.admitted = false
-        queue.finishing = false
-        queue.activeSessionId = item.sessionId
+      while (queue.pending > 0 && !this.disposed) {
+        const item = queue.nextItem()
+        if (!item || this.disposed) break
+        queue.beginRun(item)
         try {
           await this.#runPrompt(item)
         } catch (error) {
@@ -1118,24 +1119,13 @@ export class TelegramBridge {
           this.log('warn', `Telegram 任务处理失败（${error?.code ?? error?.name ?? 'unknown'}）`)
           await this.#safeSend(chat, `⚠️ 处理失败：${this.#friendlyError(error)}`)
         } finally {
-          queue.admitted = false
-          queue.activeSessionId = null
-          queue.finishing = false
-          const admission = queue.admission
-          queue.admission = null
-          admission?.resolve()
+          queue.endRun()
         }
         this.onChange?.()
       }
     } finally {
-      queue.running = false
-      queue.activeSessionId = null
-      queue.finishing = false
-      queue.admitted = false
-      const admission = queue.admission
-      queue.admission = null
-      admission?.resolve()
-      if (queue.items.length === 0) this.queues.delete(chat)
+      queue.finishDrain()
+      if (queue.pending === 0 && this.queues.get(chat) === queue) this.queues.delete(chat)
       this.onChange?.()
     }
   }
@@ -1152,53 +1142,55 @@ export class TelegramBridge {
       error.code = 'file_too_large'
       throw error
     }
-    let data
-    try {
-      data = await this.downloadFile(file.fileId, this.#requestSignal(FILE_DOWNLOAD_TIMEOUT_MS))
-    } catch (error) {
-      this.log('warn', `下载 Telegram 文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
-      const wrapped = new Error(error?.message || '下载 Telegram 文件失败，请稍后重试。')
-      wrapped.code = error?.code ?? 'file_download_failed'
-      throw wrapped
-    }
-    if (!data || typeof data.byteLength !== 'number') {
-      const error = new Error('Telegram 文件内容无效。')
-      error.code = 'file_download_failed'
-      throw error
-    }
-    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data)
-    if (bytes.length > MAX_TELEGRAM_DOWNLOAD_BYTES) {
-      const error = new Error(`文件「${formatDisplayText(file.fileName, 80, '文件')}」超过 Telegram 的 20 MB 下载上限，无法获取。`)
-      error.code = 'file_too_large'
-      throw error
-    }
-    if (verifyBinding && !verifyBinding()) {
-      const error = new Error('对话已切换，消息没有发送。')
-      error.code = 'conversation_changed'
-      throw error
-    }
-    if (!this.ctx.fileUploads || typeof this.ctx.fileUploads.uploadStream !== 'function') {
-      const error = new Error('当前 DSH 不支持流式文件上传，请更新 DSH 后重试。')
-      error.code = 'file_upload_unavailable'
-      throw error
-    }
-    try {
-      const uploaded = await this.ctx.fileUploads.uploadStream({
-        sessionId,
-        data: (async function* () { yield bytes })(),
-        name: file.fileName,
-        signal: this.#requestSignal(FILE_UPLOAD_TIMEOUT_MS),
-      })
-      if (!uploaded || typeof uploaded.receiptId !== 'string' || uploaded.receiptId === '') {
-        throw new Error('DSH 没有返回文件上传凭据。')
+    return this.#withFileTransfer(async () => {
+      let data
+      try {
+        data = await this.downloadFile(file.fileId, this.#requestSignal(FILE_DOWNLOAD_TIMEOUT_MS))
+      } catch (error) {
+        this.log('warn', `下载 Telegram 文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+        const wrapped = new Error(error?.message || '下载 Telegram 文件失败，请稍后重试。')
+        wrapped.code = error?.code ?? 'file_download_failed'
+        throw wrapped
       }
-      return { type: 'file', receiptId: uploaded.receiptId }
-    } catch (error) {
-      this.log('warn', `上传 Telegram 文件到 DSH 失败（${error?.code ?? error?.name ?? 'unknown'}）`)
-      const wrapped = new Error('文件无法附加到所选 DSH 对话，请稍后重试。')
-      wrapped.code = 'file_upload_failed'
-      throw wrapped
-    }
+      if (!data || typeof data.byteLength !== 'number') {
+        const error = new Error('Telegram 文件内容无效。')
+        error.code = 'file_download_failed'
+        throw error
+      }
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      if (bytes.length > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+        const error = new Error(`文件「${formatDisplayText(file.fileName, 80, '文件')}」超过 Telegram 的 20 MB 下载上限，无法获取。`)
+        error.code = 'file_too_large'
+        throw error
+      }
+      if (verifyBinding && !verifyBinding()) {
+        const error = new Error('对话已切换，消息没有发送。')
+        error.code = 'conversation_changed'
+        throw error
+      }
+      if (!this.ctx.fileUploads || typeof this.ctx.fileUploads.uploadStream !== 'function') {
+        const error = new Error('当前 DSH 不支持流式文件上传，请更新 DSH 后重试。')
+        error.code = 'file_upload_unavailable'
+        throw error
+      }
+      try {
+        const uploaded = await this.ctx.fileUploads.uploadStream({
+          sessionId,
+          data: (async function* () { yield bytes })(),
+          name: file.fileName,
+          signal: this.#requestSignal(FILE_UPLOAD_TIMEOUT_MS),
+        })
+        if (!uploaded || typeof uploaded.receiptId !== 'string' || uploaded.receiptId === '') {
+          throw new Error('DSH 没有返回文件上传凭据。')
+        }
+        return { type: 'file', receiptId: uploaded.receiptId }
+      } catch (error) {
+        this.log('warn', `上传 Telegram 文件到 DSH 失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+        const wrapped = new Error('文件无法附加到所选 DSH 对话，请稍后重试。')
+        wrapped.code = 'file_upload_failed'
+        throw wrapped
+      }
+    })
   }
 
   #acceptanceText(item, steered) {
@@ -1226,7 +1218,7 @@ export class TelegramBridge {
 
   async #waitForSteers(queue) {
     while (queue.steering > 0 && !this.disposed && !this.signal.aborted) {
-      const pending = [...queue.steerPromises]
+      const pending = queue.pendingSteerPromises()
       if (pending.length === 0) {
         await new Promise(resolve => setTimeout(resolve, 25))
         continue
@@ -1291,7 +1283,7 @@ export class TelegramBridge {
     }
     await this.#submitPrompt(chat, sessionId, promptContent, 'steer')
     const queue = this.queues.get(chat)
-    if (queue) queue.steerEpoch += 1
+    queue?.markSteerAccepted()
     await this.#safeSend(chat, this.#acceptanceText(item, true))
   }
 
@@ -1335,12 +1327,9 @@ export class TelegramBridge {
     }
     const steered = this.#isRunning(sessionId)
     await this.#submitPrompt(chat, sessionId, promptContent, steered ? 'steer' : 'queue')
-    if (steered && queue) queue.steerEpoch += 1
+    if (steered) queue?.markSteerAccepted()
     await this.#safeSend(chat, this.#acceptanceText(item, steered))
-    if (queue?.admission) {
-      queue.admitted = true
-      queue.admission.resolve()
-    }
+    queue?.openAdmission()
     const startedAt = Date.now()
     let progressSent = false
 
@@ -1365,11 +1354,11 @@ export class TelegramBridge {
         const steeredDuringWait = Boolean(queue && queue.steerEpoch !== seenEpoch)
         if (waited.reason === 'idle' && steeredDuringWait) continue
         if (waited.reason === 'input-required' && queue && queue.steerEpoch !== runEpoch) {
-          queue.finishing = true
+          queue.requestFinalize()
           await this.#safeSend(chat, INPUT_REQUIRED_STEER_NOTICE)
           await this.#waitForInputResolution(sessionId)
           if (this.disposed || this.signal.aborted) return
-          queue.finishing = false
+          queue.reopenForWatch()
           continue
         }
         if (waited.reason === 'idle' && records.length === 0 && Number(waited?.state?.cursor ?? -1) <= afterSeq) {
@@ -1391,7 +1380,7 @@ export class TelegramBridge {
           if (started) continue
         }
         if (waited.reason === 'idle' && queue && (queue.steering > 0 || queue.steerEpoch !== seenEpoch)) continue
-        if (queue) queue.finishing = true
+        queue?.requestFinalize()
         const text = extractAssistantText(records)
         if (waited.reason === 'input-required') {
           await this.#sendLongText(chat, text ? `${text}\n\n${INPUT_REQUIRED_NOTICE}` : INPUT_REQUIRED_NOTICE)

@@ -5,7 +5,7 @@ import vm from 'node:vm'
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 
-function createReact(snapshot) {
+function createReact(snapshot, options = {}) {
   const Fragment = Symbol('Fragment')
   let stateIndex = 0
   const flatten = items => items.flatMap(item => Array.isArray(item) ? flatten(item) : [item])
@@ -22,11 +22,13 @@ function createReact(snapshot) {
     },
     useCallback(callback) { return callback },
     useRef(initial) { return { current: initial } },
-    useEffect() {},
+    useEffect(effect, dependencies) {
+      options.onEffect?.(effect, dependencies)
+    },
   }
 }
 
-function renderTelegram(snapshot) {
+function renderTelegram(snapshot, options = {}) {
   let registration
   const storage = { getItem: () => null, setItem: () => {} }
   const sandbox = {
@@ -36,11 +38,16 @@ function renderTelegram(snapshot) {
     },
     requestAnimationFrame: callback => { callback(); return 1 },
     console,
+    AbortController,
   }
+  if (options.document !== undefined) sandbox.document = options.document
+  if (options.fetch !== undefined) sandbox.fetch = options.fetch
+  if (options.setTimeout !== undefined) sandbox.setTimeout = options.setTimeout
+  if (options.clearTimeout !== undefined) sandbox.clearTimeout = options.clearTimeout
   vm.runInNewContext(source, sandbox, { filename: 'client.js' })
 
   const plugin = registration.factory(name => {
-    if (name === 'react') return createReact(snapshot)
+    if (name === 'react') return createReact(snapshot, { onEffect: options.onEffect })
     throw new Error(`unexpected client dependency: ${name}`)
   })
   let dictionaries
@@ -241,4 +248,98 @@ test('opening the overview keeps the chat layout and reveals the out-of-flow det
   assert.equal(revealed.selector, '.tg-overview-body')
   assert.equal(revealed.options.block, 'nearest')
   assert.equal(revealed.options.inline, 'nearest')
+})
+
+test('polling pauses while the page is hidden, resumes on visibility, and cancels on cleanup', async () => {
+  const listeners = new Set()
+  const document = {
+    hidden: false,
+    visibilityState: 'visible',
+    addEventListener(type, listener) {
+      if (type === 'visibilitychange') listeners.add(listener)
+    },
+    removeEventListener(type, listener) {
+      if (type === 'visibilitychange') listeners.delete(listener)
+    },
+  }
+  const setVisibility = hidden => {
+    document.hidden = hidden
+    document.visibilityState = hidden ? 'hidden' : 'visible'
+    for (const listener of [...listeners]) listener()
+  }
+  let now = 0
+  let nextTimerId = 1
+  const timers = new Map()
+  const fakeSetTimeout = (callback, delay = 0) => {
+    const id = nextTimerId++
+    timers.set(id, { at: now + Math.max(0, Number(delay) || 0), callback })
+    return id
+  }
+  const fakeClearTimeout = id => { timers.delete(id) }
+  const flush = async () => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const advance = async ms => {
+    now += ms
+    for (;;) {
+      let chosen = null
+      for (const [id, timer] of timers) {
+        if (timer.at > now) continue
+        if (!chosen || timer.at < chosen[1].at) chosen = [id, timer]
+      }
+      if (!chosen) break
+      timers.delete(chosen[0])
+      chosen[1].callback()
+      await flush()
+    }
+    await flush()
+  }
+  const requests = []
+  const fetchImpl = (url, init = {}) => new Promise((resolve, reject) => {
+    const request = {
+      url,
+      init,
+      respond: () => resolve({
+        ok: true,
+        status: 200,
+        json: async () => connectedSnapshot(true),
+      }),
+    }
+    init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {
+      name: 'AbortError',
+    })), { once: true })
+    requests.push(request)
+  })
+  const effects = []
+  renderTelegram(connectedSnapshot(true), {
+    document,
+    fetch: fetchImpl,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    onEffect: (effect, dependencies) => effects.push({ effect, dependencies }),
+  })
+  assert.ok(effects.length >= 1)
+  const cleanup = effects[0].effect()
+  assert.equal(requests.length, 1)
+  assert.match(requests[0].url, /\/state$/)
+  requests[0].respond()
+  await flush()
+  assert.equal(timers.size, 1)
+  assert.equal([...timers.values()][0].at, now + 2500)
+
+  setVisibility(true)
+  assert.equal(timers.size, 0)
+  await advance(20_000)
+  assert.equal(requests.length, 1)
+
+  setVisibility(false)
+  await advance(0)
+  assert.equal(requests.length, 2)
+  cleanup()
+  await flush()
+  assert.equal(requests[1].init.signal.aborted, true)
+  assert.equal(timers.size, 0)
+  await advance(20_000)
+  assert.equal(requests.length, 2)
 })

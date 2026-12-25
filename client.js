@@ -1486,7 +1486,26 @@ body[data-ds-dark-theme] .tg-chat-card {
         let timer = null
         let controller = null
         let timeout = null
+        let inFlight = false
+        let refreshWhenVisible = false
+        const hidden = () => typeof document !== 'undefined'
+          && (document.visibilityState === 'hidden' || document.hidden === true)
+        const cancelTimer = () => {
+          if (timer === null) return
+          clearTimeout(timer)
+          timer = null
+        }
+        const schedule = (delay) => {
+          cancelTimer()
+          if (!alive || hidden()) return
+          timer = setTimeout(() => {
+            timer = null
+            void load()
+          }, delay)
+        }
         const load = async () => {
+          if (!alive || inFlight || hidden()) return
+          inFlight = true
           controller = new AbortController()
           let timedOut = false
           timeout = setTimeout(() => {
@@ -1505,14 +1524,40 @@ body[data-ds-dark-theme] .tg-chat-card {
             setLoadError(timedOut ? new ApiError('', 'network', 0, true) : error)
           } finally {
             if (timeout !== null) clearTimeout(timeout)
-            if (alive) timer = setTimeout(load, 2500)
+            timeout = null
+            inFlight = false
+            controller = null
+            if (alive && !hidden()) {
+              const delay = refreshWhenVisible ? 0 : 2500
+              refreshWhenVisible = false
+              schedule(delay)
+            } else refreshWhenVisible = false
           }
+        }
+        const onVisibilityChange = () => {
+          if (!alive) return
+          if (hidden()) {
+            cancelTimer()
+            return
+          }
+          if (inFlight) {
+            refreshWhenVisible = true
+            return
+          }
+          if (timer === null) schedule(0)
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibilityChange)
         }
         void load()
         return () => {
           alive = false
-          if (timer !== null) clearTimeout(timer)
+          cancelTimer()
           if (timeout !== null) clearTimeout(timeout)
+          timeout = null
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisibilityChange)
+          }
           controller?.abort()
         }
       }, [reloadKey, applySnapshot])

@@ -35,6 +35,8 @@ const RECORD_KEY = 'dsh-telegram-bot/bot'
 const MAX_MESSAGES = 80
 const MAX_BODY_BYTES = 24 * 1024
 const TOKEN_MAX_LENGTH = 256
+const MAX_INBOUND_BACKLOG = 24
+const INBOUND_OVERFLOW_NOTICE_INTERVAL_MS = 5_000
 
 class HttpError extends Error {
   constructor(status, message, code = 'request_failed') {
@@ -107,6 +109,41 @@ async function readJsonBody(req) {
   return value
 }
 
+function requestHeader(req, name) {
+  const headers = req?.headers
+  if (!headers) return undefined
+  if (typeof headers.get === 'function') return headers.get(name) ?? undefined
+  return headers[name] ?? headers[name.toLowerCase()]
+}
+
+function checkWriteRequest(req, webServer) {
+  const contentType = requestHeader(req, 'content-type')
+  const mediaType = typeof contentType === 'string' ? contentType.split(';', 1)[0].trim().toLowerCase() : ''
+  if (mediaType !== 'application/json') {
+    throw new HttpError(415, '请求必须使用 application/json。', 'unsupported_media_type')
+  }
+  const origin = requestHeader(req, 'origin')
+  if (origin === undefined) return
+  let trustedOrigin = null
+  try {
+    if (typeof webServer?.getOrigin === 'function') trustedOrigin = new URL(webServer.getOrigin()).origin
+  } catch {
+    trustedOrigin = null
+  }
+  let requestOrigin = null
+  if (typeof origin === 'string' && origin !== 'null') {
+    try {
+      const parsed = new URL(origin)
+      if (parsed.origin === origin) requestOrigin = parsed.origin
+    } catch {
+      requestOrigin = null
+    }
+  }
+  if (trustedOrigin === null || requestOrigin === null || requestOrigin !== trustedOrigin) {
+    throw new HttpError(403, '请求来源与 DSH Web 界面不一致。', 'origin_forbidden')
+  }
+}
+
 function normalizeStoredHistory(value) {
   const stats = {
     received: Math.max(0, Number(value?.stats?.received) || 0),
@@ -171,6 +208,7 @@ export function apply(ctx, config = {}) {
   let bridge = null
   const bridgeAbort = new AbortController()
   const inboundChains = new Map()
+  const inboundOverflowNoticeAt = new Map()
 
   function log(level, message) {
     try {
@@ -389,25 +427,48 @@ export function apply(ctx, config = {}) {
   }
 
   function scheduleInbound(chatId, operation) {
-    if (!chatId || !bridge) return
-    const previous = inboundChains.get(chatId) ?? Promise.resolve()
-    const next = previous.catch(() => {}).then(operation).catch(error => {
+    if (!chatId || !bridge) return false
+    let state = inboundChains.get(chatId)
+    if (state && state.pending >= MAX_INBOUND_BACKLOG) return false
+    if (!state) {
+      state = { tail: Promise.resolve(), pending: 0 }
+      inboundChains.set(chatId, state)
+    }
+    state.pending += 1
+    const next = state.tail.catch(() => {}).then(operation).catch(error => {
       log('warn', `Telegram 入站处理失败（${error?.name ?? 'unknown'}）`)
     }).finally(() => {
-      if (inboundChains.get(chatId) === next) inboundChains.delete(chatId)
+      state.pending -= 1
+      if (inboundChains.get(chatId) === state && state.pending === 0) inboundChains.delete(chatId)
     })
-    inboundChains.set(chatId, next)
+    state.tail = next
+    return true
+  }
+
+  async function notifyInboundOverflow(chatId) {
+    const now = Date.now()
+    const previous = inboundOverflowNoticeAt.get(chatId)
+    if (previous !== undefined && now - previous < INBOUND_OVERFLOW_NOTICE_INTERVAL_MS) return
+    inboundOverflowNoticeAt.set(chatId, now)
+    log('warn', 'Telegram 入站处理积压达到上限，已丢弃最迟到达的更新。')
+    try {
+      await sendOutbound(chatId, '⚠️ 短时间内收到的消息过多，部分消息未处理。请稍后重发。')
+    } catch (error) {
+      log('warn', `Telegram 入站积压提示发送失败（${error?.name ?? 'unknown'}）`)
+    }
   }
 
   function dispatchAcceptedUpdates(events) {
     if (!bridge) return
     for (const event of events) {
       if (event.type === 'message') {
-        scheduleInbound(event.chatId, () => bridge.handleMessage(event.chatId, event.text, event.kind, event.file))
+        if (!scheduleInbound(event.chatId, () => bridge.handleMessage(event.chatId, event.text, event.kind, event.file))) {
+          void notifyInboundOverflow(event.chatId)
+        }
       } else if (event.type === 'callback') {
         const callback = event.callback
         const chatId = String(callback.message?.chat?.id ?? callback.from?.id ?? '')
-        scheduleInbound(chatId, async () => {
+        const accepted = scheduleInbound(chatId, async () => {
           try {
             const api = await telegramApi(token)
             await api.answerCallbackQuery(callback.id)
@@ -416,6 +477,7 @@ export function apply(ctx, config = {}) {
           }
           await bridge.handleCallback(chatId, typeof callback.data === 'string' ? callback.data : '')
         })
+        if (!accepted) void notifyInboundOverflow(chatId)
       }
     }
   }
@@ -724,6 +786,7 @@ export function apply(ctx, config = {}) {
             sendJson(res, 403, { ok: false, error: '仅 DSH 的所有者可以操作 Telegram 连接。', code: 'forbidden' })
             return
           }
+          if (method === 'POST') checkWriteRequest(req, ctx.webServer)
           await operation(req, res)
         } catch (error) {
           if (error instanceof HttpError) {
@@ -779,6 +842,8 @@ export function apply(ctx, config = {}) {
     bridgeAbort.abort()
     bridge?.dispose()
     stopPolling()
+    inboundChains.clear()
+    inboundOverflowNoticeAt.clear()
   }, 'telegram: polling lifecycle')
 
   async function bootstrap() {

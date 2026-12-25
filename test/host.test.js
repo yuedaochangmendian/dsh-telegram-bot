@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -297,12 +297,21 @@ function makeResponse() {
   }
 }
 
-async function callRoute(routes, suffix, { method = 'POST', body, peer = { principal: { kind: 'owner' } } } = {}) {
+async function callRoute(routes, suffix, {
+  method = 'POST',
+  body,
+  peer = { principal: { kind: 'owner' } },
+  headers = {},
+} = {}) {
   const route = routes.get(`/plugins/dsh-telegram-bot${suffix}`)
   assert.ok(route, `missing route ${suffix}`)
+  const requestHeaders = {
+    ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    ...headers,
+  }
   const req = body === undefined
-    ? { method }
-    : Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method })
+    ? { method, headers: requestHeaders }
+    : Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method, headers: requestHeaders })
   const res = makeResponse()
   await route.handler(req, res, peer)
   assert.equal(res.ended, true)
@@ -350,6 +359,68 @@ test('host routes require an authenticated owner and show a safe unconfigured st
   const wrongMethod = await callRoute(harness.routes, '/state', { method: 'POST', body: {} })
   assert.equal(wrongMethod.status, 405)
   assert.equal(wrongMethod.headers.allow, 'GET')
+})
+
+test('host write routes require JSON and reject foreign or malformed origins', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-route-guard-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const harness = createHostHarness()
+  t.after(async () => {
+    harness.dispose()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(async () => (await readState(harness.routes)).ready, 'host did not become ready')
+
+  const missingType = await callRoute(harness.routes, '/refresh', {
+    body: {}, headers: { 'content-type': undefined },
+  })
+  assert.equal(missingType.status, 415)
+  assert.equal(missingType.data.code, 'unsupported_media_type')
+
+  const formType = await callRoute(harness.routes, '/refresh', {
+    body: {}, headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  })
+  assert.equal(formType.status, 415)
+
+  const unverifiableOrigin = await callRoute(harness.routes, '/refresh', {
+    body: {}, headers: { origin: 'https://dsh.test:8443' },
+  })
+  assert.equal(unverifiableOrigin.status, 403)
+  assert.equal(unverifiableOrigin.data.code, 'origin_forbidden')
+
+  harness.ctx.webServer.getOrigin = () => 'https://dsh.test:8443'
+  const badOrigins = [
+    'https://attacker.test',
+    'https://dsh.test:8444',
+    'http://dsh.test:8443',
+    'null',
+    'not an origin',
+    'https://dsh.test:8443/path',
+  ]
+  for (const origin of badOrigins) {
+    const response = await callRoute(harness.routes, '/refresh', {
+      body: {}, headers: { origin },
+    })
+    assert.equal(response.status, 403, `origin should be rejected: ${origin}`)
+    assert.equal(response.data.code, 'origin_forbidden')
+  }
+
+  const sameOrigin = await callRoute(harness.routes, '/refresh', {
+    body: {},
+    headers: { origin: 'https://dsh.test:8443', 'content-type': 'application/json; charset=utf-8' },
+  })
+  assert.equal(sameOrigin.status, 409)
+  assert.equal(sameOrigin.data.code, 'not_connected')
+
+  const noOrigin = await callRoute(harness.routes, '/refresh', {
+    body: {}, headers: { origin: undefined },
+  })
+  assert.equal(noOrigin.status, 409)
 })
 
 test('host filters updates, persists local history, sends replies, and keeps the token private', async t => {
@@ -986,4 +1057,187 @@ test('incoming Telegram document is downloaded, staged, and attached to the DSH 
   assert.ok(fileMessage)
   assert.equal(fileMessage.kind, 'text')
   assert.equal('file' in fileMessage, false)
+})
+
+test('two chats can finish host-relayed document sends without the shared transfer limit deadlocking', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-host-concurrent-'))
+  const deliveredDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-host-files-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  telegram.state.queues.set(TOKEN, [[
+    {
+      update_id: 200,
+      message: {
+        message_id: 20, date: 1700002000,
+        from: { id: 42, is_bot: false, first_name: 'Owner A' },
+        chat: { id: 42, type: 'private' }, text: '任务 A',
+      },
+    },
+    {
+      update_id: 201,
+      message: {
+        message_id: 21, date: 1700002001,
+        from: { id: 43, is_bot: false, first_name: 'Owner B' },
+        chat: { id: 43, type: 'private' }, text: '任务 B',
+      },
+    },
+  ]])
+  globalThis.fetch = telegram.fetchImpl
+  await mkdir(path.join(home, 'telegram-bot'), { recursive: true })
+  await writeFile(path.join(home, 'telegram-bot', 'state.json'), JSON.stringify({
+    messages: [],
+    stats: { received: 0, sent: 0, ignored: 0 },
+    lastUpdateId: 0,
+    bridge: {
+      workspaces: { 42: 'ws-a', 43: 'ws-a' },
+      bindings: { 42: 's-a', 43: 's-b' },
+      labels: {},
+    },
+  }))
+  const deliveredA = path.join(deliveredDir, 'a.txt')
+  const deliveredB = path.join(deliveredDir, 'b.txt')
+  await writeFile(deliveredA, 'document a')
+  await writeFile(deliveredB, 'document b')
+
+  const workspace = {
+    id: 'ws-a',
+    title: 'Alpha',
+    defaultEnvironmentId: 'env-a',
+    sessionIds: ['s-a', 's-b'],
+  }
+  const summaries = ['s-a', 's-b'].map((sessionId, index) => ({
+    sessionId,
+    updatedAt: 100 - index,
+    running: false,
+    blank: false,
+    projections: { values: { title: `Task ${sessionId}` } },
+  }))
+  const seqBySession = new Map([['s-a', 10], ['s-b', 20]])
+  const fileBySession = new Map([['s-a', deliveredA], ['s-b', deliveredB]])
+  const prompts = []
+  const dshServices = {
+    agents: { get: () => undefined },
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      environments: { mainDirectory: () => deliveredDir },
+      list: () => [workspace],
+      get: id => id === workspace.id ? workspace : undefined,
+    },
+    sessionController: {
+      list: async () => ({ items: summaries }),
+      create: async () => ({ sessionId: 's-new' }),
+      rename: async request => ({ title: request.title, seq: 1 }),
+      resolveAgent: async sessionId => ({ agent: { session: { seq: seqBySession.get(sessionId) } } }),
+      prompt: async request => {
+        prompts.push(request)
+        seqBySession.set(request.sessionId, seqBySession.get(request.sessionId) + 1)
+        return { accepted: true }
+      },
+      events: async request => ({
+        records: [],
+        hasMore: false,
+        cursor: seqBySession.get(request.address.sessionId) ?? 0,
+      }),
+      wait: async request => {
+        const seq = seqBySession.get(request.sessionId) + 1
+        seqBySession.set(request.sessionId, seq)
+        const file = fileBySession.get(request.sessionId)
+        return {
+          reason: 'idle',
+          state: { cursor: seq, active: true, running: false, queue: [], pendingInput: [] },
+          output: {
+            truncated: false,
+            records: [{
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq,
+                data: { message: { content: [{ type: 'text', text: `完成 ${request.sessionId}\n[文件](<${file}>)` }] } },
+              },
+            }],
+          },
+        }
+      },
+      state: async () => ({ active: true, running: false, queue: [], pendingInput: [] }),
+    },
+  }
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } }, dshServices)
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(50)
+    await rm(home, { recursive: true, force: true })
+    await rm(deliveredDir, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42, 43], pollTimeoutSeconds: 5, proxyUrl: '' })
+  await waitFor(() => prompts.length === 2, 'both chats did not submit prompts')
+  await waitFor(() => telegram.state.calls.filter(call => call.method === 'sendDocument').length === 2,
+    'both concurrent document sends did not finish')
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.chat_id === '42'
+    && call.payload.text?.includes('完成 s')), 'first chat reply was not relayed')
+  await waitFor(() => telegram.state.calls.some(call =>
+    call.method === 'sendMessage' && call.payload.chat_id === '43'
+    && call.payload.text?.includes('完成 s')), 'second chat reply was not relayed')
+  assert.deepEqual(prompts.map(prompt => prompt.sessionId).sort(), ['s-a', 's-b'])
+  assert.deepEqual(prompts.map(prompt => prompt.mode), ['queue', 'queue'])
+})
+
+test('a Telegram burst over the inbound backlog cap is dropped with a rate-limited notice', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-tg-inbound-cap-'))
+  const previousHome = process.env.DSH_HOME
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  const telegram = createTelegramFetch()
+  globalThis.fetch = telegram.fetchImpl
+  const burst = (start, count) => Array.from({ length: count }, (_, index) => ({
+    update_id: start + index,
+    message: {
+      message_id: start + index,
+      date: 1700001000 + index,
+      from: { id: 42, is_bot: false, first_name: 'Owner' },
+      chat: { id: 42, type: 'private' },
+      text: `burst message ${start + index}`,
+    },
+  }))
+  telegram.state.queues.set(TOKEN, [burst(100, 25)])
+  const harness = createHostHarness({ [RECORD_KEY]: { kind: 'api-key', key: TOKEN } })
+  t.after(async () => {
+    harness.dispose()
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await wait(50)
+    await rm(home, { recursive: true, force: true })
+  })
+
+  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  const guidanceCalls = () => telegram.state.calls.filter(call =>
+    call.method === 'sendMessage'
+    && call.payload.text?.includes('还没有选择工作区。发送 /workspaces 查看并选择工作区'))
+  const overflowCalls = () => telegram.state.calls.filter(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('部分消息未处理'))
+
+  await waitFor(() => guidanceCalls().length === 24, 'the first 24 messages were not handled')
+  await waitFor(() => overflowCalls().length === 1, 'the overflow notice was not sent')
+  assert.equal(guidanceCalls().length, 24)
+  assert.match(overflowCalls()[0].payload.text, /请稍后重发/)
+  const persistedFile = path.join(home, 'telegram-bot', 'state.json')
+  await waitFor(async () => {
+    const persisted = JSON.parse(await readFile(persistedFile, 'utf8').catch(() => '{}'))
+    return persisted.stats?.sent === 25
+  }, 'the first burst replies were not persisted')
+  await wait(20)
+  await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN),
+    'polling did not wait for the next batch')
+
+  assert.equal(telegram.state.deliver(burst(125, 25), TOKEN), true)
+  await waitFor(() => guidanceCalls().length === 48, 'the backlog did not recover after draining')
+  await wait(30)
+  assert.equal(overflowCalls().length, 1)
 })
