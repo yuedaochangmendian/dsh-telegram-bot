@@ -151,6 +151,7 @@ function createHostHarness(records = {}, dsh = {}) {
     },
     sessionController: dsh.sessionController ?? {
       list: async () => ({ items: [] }),
+      events: async () => ({ records: [], hasMore: false, cursor: 0 }),
     },
     logger: {
       info: message => logs.push(['info', message]),
@@ -559,6 +560,37 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
         dshState.prompts.push(request)
         return { accepted: true }
       },
+      events: async request => {
+        dshState.eventRequests ??= []
+        dshState.eventRequests.push(request)
+        return {
+          records: [
+            {
+              type: 'event',
+              event: {
+                type: 'user/message',
+                seq: 1,
+                time: 1000,
+                data: {
+                  source: { kind: 'user' },
+                  content: [{ type: 'text', text: '之前的请求' }],
+                },
+              },
+            },
+            {
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq: 2,
+                time: 2000,
+                data: { message: { content: [{ type: 'text', text: '之前的回答' }] } },
+              },
+            },
+          ],
+          hasMore: false,
+          cursor: dshState.seq,
+        }
+      },
       wait: async () => {
         dshState.seq += 2
         return {
@@ -639,6 +671,17 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
     'selected session was not visible in plugin state')
   await waitFor(() => telegram.state.calls.some(call =>
     call.method === 'sendMessage' && call.payload.text?.includes('已选择 DSH 对话')), 'selection confirmation missing')
+  const confirmation = [...telegram.state.calls].reverse().find(call =>
+    call.method === 'sendMessage' && call.payload.text?.includes('已选择 DSH 对话'))
+  assert.match(confirmation.payload.text, /【最近对话】/)
+  assert.match(confirmation.payload.text, /你：之前的请求/)
+  assert.match(confirmation.payload.text, /助手：之前的回答/)
+  const selectedState = await readState(harness.routes)
+  assert.deepEqual(selectedState.bridge.recent.messages.map(({ role, text }) => ({ role, text })), [
+    { role: 'user', text: '之前的请求' },
+    { role: 'assistant', text: '之前的回答' },
+  ])
+  assert.equal(dshState.eventRequests.at(-1).address.sessionId, 's-a')
   assert.equal(telegram.state.calls.some(call => call.method === 'answerCallbackQuery'
     && call.payload.callback_query_id === 'callback-session'), true)
 

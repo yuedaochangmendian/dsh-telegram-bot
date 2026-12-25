@@ -5,6 +5,7 @@ import {
   TelegramApiError,
   createTelegramApi,
   extractAssistantText,
+  extractRecentConversation,
   formatDisplayText,
   formatTelegramMarkdown,
   isAllowedPrivateCallback,
@@ -87,6 +88,82 @@ test('assistant text extraction is ordered, text-only, and deduplicated', () => 
   ]
   assert.equal(extractAssistantText(records), 'first\n\nsecond')
   assert.equal(extractAssistantText([]), '')
+})
+
+test('recent conversation keeps only real human and assistant text in chronological order', () => {
+  const event = (seq, time, type, data) => ({
+    type: 'event',
+    event: { type, seq, time, data },
+  })
+  const records = [
+    event(5, 5000, 'user/message', {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '第二个问题\n带换行' }, { type: 'image' }],
+    }),
+    event(1, 1000, 'user/message', {
+      source: { kind: 'runtime-context' },
+      content: [{ type: 'text', text: '<system-reminder>injected</system-reminder>' }],
+    }),
+    event(3, 3000, 'assistant/message', {
+      message: { content: [
+        { type: 'reasoning', text: 'private thinking' },
+        { type: 'tool-call', name: 'hidden tool' },
+        { type: 'text', text: '第一段回答' },
+      ] },
+    }),
+    event(2, 2000, 'user/message', {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '  第一个问题  ' }],
+    }),
+    event(4, 4000, 'assistant/message', {
+      message: { content: [{ type: 'reasoning', text: 'only thinking' }, { type: 'tool-call' }] },
+    }),
+    event(6, 6000, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'a'.repeat(30) }] },
+    }),
+    event(5, 5000, 'user/message', {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '重复事件' }],
+    }),
+    event(7, 7000, 'user/message', {
+      source: { kind: 'time-context' },
+      content: [{ type: 'text', text: 'hidden time' }],
+    }),
+    event(8, 8000, 'tool/result', { text: 'hidden tool result' }),
+  ]
+  const all = extractRecentConversation(records, { limit: 10, maxChars: 100 })
+  assert.deepEqual(all, [
+    { role: 'user', text: '第一个问题', at: 2000 },
+    { role: 'assistant', text: '第一段回答', at: 3000 },
+    { role: 'user', text: '第二个问题 带换行', at: 5000 },
+    { role: 'assistant', text: 'a'.repeat(30), at: 6000 },
+  ])
+  assert.equal(JSON.stringify(all).includes('system-reminder'), false)
+  assert.equal(JSON.stringify(all).includes('private thinking'), false)
+  assert.equal(JSON.stringify(all).includes('hidden tool'), false)
+  assert.equal(JSON.stringify(all).includes('hidden time'), false)
+  assert.deepEqual(extractRecentConversation(records, { limit: 2, maxChars: 20 }), [
+    { role: 'user', text: '第二个问题 带换行', at: 5000 },
+    { role: 'assistant', text: `${'a'.repeat(19)}…`, at: 6000 },
+  ])
+  assert.deepEqual(extractRecentConversation(null), [])
+})
+
+test('recent conversation keeps the latest user prompt when assistant progress fills the window', () => {
+  const records = [
+    { type: 'event', event: {
+      type: 'user/message', seq: 1, time: 1000,
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '最新问题' }] },
+    } },
+    ...[2, 3, 4, 5, 6].map(seq => ({ type: 'event', event: {
+      type: 'assistant/message', seq, time: seq * 1000,
+      data: { message: { content: [{ type: 'text', text: `进度 ${seq}` }] } },
+    } })),
+  ]
+  assert.deepEqual(
+    extractRecentConversation(records, { limit: 4, maxChars: 100 }).map(message => message.text),
+    ['最新问题', '进度 4', '进度 5', '进度 6'],
+  )
 })
 
 test('long assistant replies split below Telegram limits and report truncation', () => {

@@ -112,6 +112,13 @@ window.__ModuleLoader__.load({
       bridgeTelegramPrivate: '与 Bot 的私聊',
       bridgeChatId: '聊天 ID',
       bridgeDshContext: 'DSH 对话',
+      bridgeRecent: '最近对话',
+      bridgeRecentLoading: '正在读取最近对话…',
+      bridgeRecentEmpty: '暂无可显示的文本消息。',
+      bridgeRecentError: '暂时无法读取最近对话。',
+      bridgeRecentStale: '暂时无法刷新，以下是上次读取的内容。',
+      bridgeRecentUser: '你',
+      bridgeRecentAssistant: '助手',
       overviewShow: '连接与概览',
       overviewHide: '收起概览',
       overviewToggleAria: '展开或收起连接与对话信息',
@@ -225,6 +232,13 @@ window.__ModuleLoader__.load({
       bridgeTelegramPrivate: 'Private chat with bot',
       bridgeChatId: 'Chat ID',
       bridgeDshContext: 'DSH conversation',
+      bridgeRecent: 'Recent conversation',
+      bridgeRecentLoading: 'Reading recent conversation…',
+      bridgeRecentEmpty: 'No text messages to show yet.',
+      bridgeRecentError: 'Unable to read the recent conversation.',
+      bridgeRecentStale: 'Unable to refresh; showing the last read messages.',
+      bridgeRecentUser: 'You',
+      bridgeRecentAssistant: 'Assistant',
       overviewShow: 'Connection & overview',
       overviewHide: 'Hide overview',
       overviewToggleAria: 'Show or hide connection and conversation details',
@@ -578,6 +592,71 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.tg-recent-conversation {
+  margin-top: 10px;
+  padding: 11px 13px 12px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+}
+.tg-recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.tg-recent-label {
+  color: var(--dsw-alias-brand-primary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.tg-recent-note {
+  margin: 6px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.tg-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.tg-recent-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  min-width: 0;
+}
+.tg-recent-role {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  padding: 1px 7px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.tg-recent-item-user .tg-recent-role {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, var(--dsw-alias-border-l1));
+  color: var(--dsw-alias-brand-primary);
+}
+.tg-recent-text {
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 1.55;
   overflow-wrap: anywhere;
 }
 .tg-context-strip {
@@ -1694,6 +1773,39 @@ body[data-ds-dark-theme] .tg-chat-card {
         const bridgeRunning = Boolean(bridgeSession?.running || bridgeInfo?.active)
         const bridgePending = Number(bridgeInfo?.totalPending) || 0
         const bridgeStatusText = `${bridgeRunning ? tr('bridgeRunning') : tr('bridgeIdle')}${bridgePending > 0 ? ` · ${tr('bridgeQueued')} ${bridgePending}` : ''}`
+        const bridgeRecent = bridgeSelected ? bridgeInfo?.recent || null : null
+        const bridgeRecentMessages = Array.isArray(bridgeRecent?.messages)
+          ? bridgeRecent.messages.filter(message => message && typeof message.text === 'string' && message.text !== '')
+          : []
+        const bridgeRecentNotice = !bridgeSelected ? null
+          : !bridgeRecent || bridgeRecent.loading ? tr('bridgeRecentLoading')
+            : bridgeRecent.error
+              ? (bridgeRecentMessages.length ? tr('bridgeRecentStale') : tr('bridgeRecentError'))
+              : bridgeRecentMessages.length === 0 ? tr('bridgeRecentEmpty') : null
+        const bridgeRecentSection = bridgeSelected
+          ? h('div', {
+              className: 'tg-recent-conversation',
+              role: 'group',
+              'aria-label': tr('bridgeRecent'),
+            },
+            h('div', { className: 'tg-recent-head' },
+              h('span', { className: 'tg-recent-label' }, tr('bridgeRecent')),
+            ),
+            bridgeRecentNotice ? h('p', { className: 'tg-recent-note' }, bridgeRecentNotice) : null,
+            bridgeRecentMessages.length
+              ? h('ol', { className: 'tg-recent-list' },
+                  bridgeRecentMessages.map((message, index) => h('li', {
+                    key: `${message.at ?? 'recent'}:${index}`,
+                    className: `tg-recent-item tg-recent-item-${message.role === 'assistant' ? 'assistant' : 'user'}`,
+                  },
+                    h('span', { className: 'tg-recent-role' },
+                      message.role === 'assistant' ? tr('bridgeRecentAssistant') : tr('bridgeRecentUser')),
+                    h('span', { className: 'tg-recent-text' }, message.text),
+                  )),
+                )
+              : null,
+          )
+          : null
         const bridgeCard = h('section', { key: 'bridge', className: 'tg-bridge-card' },
           h('div', { className: 'tg-bridge-head' },
             h('div', null,
@@ -1721,6 +1833,7 @@ body[data-ds-dark-theme] .tg-chat-card {
               ),
             )
             : h('p', { className: 'tg-bridge-empty' }, tr('bridgeNoSelection')),
+          bridgeRecentSection,
           h('p', { className: 'tg-field-hint' }, tr('bridgeCommands')),
           h('p', { className: 'tg-field-hint' }, tr('bridgeComposerNote')),
         )

@@ -107,6 +107,7 @@ function connectedSnapshot(selected) {
     bridge: {
       workspace: selected ? { id: 'w1', title: 'Demo workspace', path: 'E:\\demo' } : null,
       session: selected ? { id: 's1', title: 'Existing conversation', running: true } : null,
+      recent: selected ? { messages: [], loading: true, error: false, fetchedAt: null } : null,
       pending: [],
       active: selected,
       totalPending: selected ? 2 : 0,
@@ -159,6 +160,51 @@ test('unselected bridge shows a compact prompt without crowding the chat header'
   assert.equal(byClass(tree, 'tg-chat-card').length, 1)
   assert.equal(byClass(tree, 'tg-overview').length, 1)
   assert.equal(byClass(tree, 'tg-messages').length, 1)
+})
+
+test('selected context lists the latest real user and assistant messages', () => {
+  const snapshot = connectedSnapshot(true)
+  snapshot.bridge.recent = {
+    messages: [
+      { role: 'user', text: '最近的问题', at: 1000 },
+      { role: 'assistant', text: '最近的回答', at: 2000 },
+    ],
+    loading: false,
+    error: false,
+    fetchedAt: 2000,
+  }
+  const tree = renderTelegram(snapshot)
+  const recent = byClass(tree, 'tg-recent-conversation')
+  assert.equal(recent.length, 1)
+  assert.equal(recent[0].props.role, 'group')
+  assert.equal(recent[0].props['aria-label'], '最近对话')
+  const items = byClass(recent[0], 'tg-recent-item')
+  assert.equal(items.length, 2)
+  assert.match(items[0].props.className, /\btg-recent-item-user\b/)
+  assert.match(text(items[0]), /你/)
+  assert.match(text(items[0]), /最近的问题/)
+  assert.match(items[1].props.className, /\btg-recent-item-assistant\b/)
+  assert.match(text(items[1]), /助手/)
+  assert.match(text(items[1]), /最近的回答/)
+})
+
+test('recent conversation card explains loading, empty, stale, and error states', () => {
+  const renderWith = recent => {
+    const snapshot = connectedSnapshot(true)
+    snapshot.bridge.recent = recent
+    return text(byClass(renderTelegram(snapshot), 'tg-recent-conversation')[0])
+  }
+  assert.match(renderWith({ messages: [], loading: true, error: false, fetchedAt: null }), /正在读取最近对话/)
+  assert.match(renderWith({ messages: [], loading: false, error: false, fetchedAt: 1 }), /暂无可显示的文本消息/)
+  assert.match(renderWith({ messages: [], loading: false, error: true, fetchedAt: 1 }), /暂时无法读取最近对话/)
+  const stale = renderWith({
+    messages: [{ role: 'user', text: '上次内容', at: 1 }],
+    loading: false,
+    error: true,
+    fetchedAt: 1,
+  })
+  assert.match(stale, /暂时无法刷新，以下是上次读取的内容/)
+  assert.match(stale, /上次内容/)
 })
 
 test('opening the overview keeps the chat layout and reveals the out-of-flow details', () => {

@@ -12,7 +12,7 @@ export const TELEGRAM_PRIVATE_CHAT_SCOPE = Object.freeze({ type: 'all_private_ch
 const QUICK_COMMAND_DEFINITIONS = Object.freeze([
   Object.freeze({ command: 'workspaces', zh: '查看并选择 DSH 工作区', en: 'Choose a DSH workspace' }),
   Object.freeze({ command: 'sessions', zh: '选择当前工作区的 DSH 对话', en: 'Choose a DSH conversation' }),
-  Object.freeze({ command: 'current', zh: '查看当前 DSH 对话与状态', en: 'Show the current DSH selection' }),
+  Object.freeze({ command: 'current', zh: '查看当前 DSH 对话、最近交流与状态', en: 'Show current DSH conversation and recent messages' }),
   Object.freeze({ command: 'new', zh: '新建并选择 DSH 对话', en: 'Start a new DSH conversation' }),
   Object.freeze({ command: 'detach', zh: '解除当前 DSH 对话绑定', en: 'Detach the DSH conversation' }),
   Object.freeze({ command: 'help', zh: '查看快捷指令帮助', en: 'Show quick command help' }),
@@ -449,6 +449,15 @@ export function formatDisplayText(value, maxLength = 80, fallback = '') {
   return `${characters.slice(0, Math.max(1, maxLength - 1)).join('').trimEnd()}…`
 }
 
+function extractTextContent(content) {
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
+}
+
 export function extractAssistantText(records) {
   if (!Array.isArray(records)) return ''
   const seen = new Set()
@@ -462,16 +471,77 @@ export function extractAssistantText(records) {
   events.sort((left, right) => Number(left.seq) - Number(right.seq))
   const parts = []
   for (const event of events) {
-    const content = event?.data?.message?.content
-    if (!Array.isArray(content)) continue
-    const text = content
-      .filter(block => block?.type === 'text' && typeof block.text === 'string')
-      .map(block => block.text)
-      .join('\n')
-      .trim()
+    const text = extractTextContent(event?.data?.message?.content)
     if (text !== '') parts.push(text)
   }
   return parts.join('\n\n')
+}
+
+/**
+ * Select the latest human and assistant text messages from DSH history.
+ *
+ * User events also carry runtime context, skill catalogs, reminders, and
+ * subagent messages. Only `source.kind === 'user'` is an actual chat turn.
+ * Assistant messages may contain reasoning and tool calls; only their text
+ * blocks are conversation content and are safe to show.
+ */
+export function extractRecentConversation(records, options = {}) {
+  if (!Array.isArray(records)) return []
+  const requestedLimit = Number(options.limit)
+  const limit = Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+    ? Math.min(requestedLimit, 20)
+    : 4
+  const requestedChars = Number(options.maxChars)
+  const maxChars = Number.isSafeInteger(requestedChars) && requestedChars >= 8
+    ? Math.min(requestedChars, 1000)
+    : 280
+  const seen = new Set()
+  const messages = []
+  for (const record of records) {
+    const event = record?.type === 'event' ? record.event : record?.event ?? record
+    if (!event || typeof event !== 'object') continue
+    const seq = Number(event.seq)
+    const hasSeq = Number.isFinite(seq)
+    if (hasSeq && seen.has(seq)) continue
+    let role = null
+    let text = ''
+    if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
+      role = 'user'
+      text = extractTextContent(event.data?.content)
+    } else if (event.type === 'assistant/message') {
+      role = 'assistant'
+      text = extractTextContent(event.data?.message?.content)
+    }
+    if (!role || text === '') continue
+    if (hasSeq) seen.add(seq)
+    const at = Number(event.time)
+    messages.push({ role, text, at: Number.isFinite(at) ? at : null, seq: hasSeq ? seq : null })
+  }
+  messages.sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0))
+  let selected = messages.slice(-limit)
+  // Long tool runs can emit many assistant progress notes. Keep the newest
+  // messages, but do not let them push the latest actual user prompt out.
+  if (messages.length > limit && !selected.some(message => message.role === 'user')) {
+    let latestUser = -1
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index].role === 'user') {
+        latestUser = index
+        break
+      }
+    }
+    if (latestUser !== -1) {
+      const chosen = new Set([latestUser])
+      for (let index = messages.length - 1; index >= 0 && chosen.size < limit; index--) {
+        chosen.add(index)
+      }
+      selected = messages.filter((_, index) => chosen.has(index))
+    }
+  }
+  return selected.map(({ role, text, at }) => ({
+    role,
+    text: formatDisplayText(text, maxChars),
+    at,
+  }))
 }
 
 export function splitMessageText(text, maxLength = 3900, maxChunks = 4) {

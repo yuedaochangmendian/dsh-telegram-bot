@@ -23,6 +23,10 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+function eventRecord(type, seq, data) {
+  return { type: 'event', event: { type, seq, time: seq * 1000, data } }
+}
+
 class FakeDsh {
   constructor() {
     this.workspaces = [
@@ -47,6 +51,9 @@ class FakeDsh {
     this.createCounter = 0
     this.waitImpl = null
     this.liveAgents = new Map()
+    this.recentRecords = []
+    this.recentImpl = null
+    this.recentCalls = []
 
     this.agents = {
       get: id => this.liveAgents.get(id),
@@ -94,6 +101,16 @@ class FakeDsh {
         this.waitCalls += 1
         if (this.waitImpl) return this.waitImpl(request)
         return this.defaultWait(request)
+      },
+      events: async request => {
+        this.recentCalls.push(request)
+        if (this.recentImpl) return this.recentImpl(request)
+        let cursor = 0
+        for (const record of this.recentRecords) {
+          const seq = Number(record?.event?.seq)
+          if (Number.isFinite(seq) && seq > cursor) cursor = seq
+        }
+        return { records: this.recentRecords, hasMore: false, cursor }
       },
       state: async request => ({
         running: false,
@@ -363,4 +380,142 @@ test('long-running prompt keeps waiting past the former 15-minute limit', async 
   assert.equal(h.sent.filter(message =>
     message.text.includes('任务仍在执行，完成后会继续在这里回复。')).length, 1)
   assert.equal(h.bridge.snapshot('42').active, false)
+})
+
+test('context summaries show recent human and assistant text without injected or tool-only events', async () => {
+  const h = makeHarness()
+  h.dsh.recentRecords = [
+    eventRecord('user/message', 10, {
+      source: { kind: 'runtime-context' },
+      content: [{ type: 'text', text: 'injected context' }],
+    }),
+    eventRecord('user/message', 11, {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '请继续修复' }],
+    }),
+    eventRecord('assistant/message', 12, {
+      message: { content: [
+        { type: 'reasoning', text: 'hidden thought' },
+        { type: 'text', text: '我先检查一下。' },
+      ] },
+    }),
+    eventRecord('assistant/message', 13, {
+      message: { content: [{ type: 'reasoning', text: 'hidden' }, { type: 'tool-call' }] },
+    }),
+    eventRecord('assistant/message', 14, {
+      message: { content: [{ type: 'text', text: '修复已经完成。' }] },
+    }),
+  ]
+
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  let text = h.sent.at(-1).text
+  assert.match(text, /【最近对话】/)
+  assert.match(text, /你：请继续修复/)
+  assert.match(text, /助手：我先检查一下。/)
+  assert.match(text, /助手：修复已经完成。/)
+  assert.doesNotMatch(text, /injected context|hidden thought|tool-call/)
+  let recent = h.bridge.snapshot('42').recent
+  assert.equal(recent.loading, false)
+  assert.equal(recent.error, false)
+  assert.deepEqual(recent.messages.map(({ role, text: messageText }) => ({ role, text: messageText })), [
+    { role: 'user', text: '请继续修复' },
+    { role: 'assistant', text: '我先检查一下。' },
+    { role: 'assistant', text: '修复已经完成。' },
+  ])
+  assert.equal(h.dsh.recentCalls.at(-1).address.sessionId, 's-a2')
+  assert.equal(h.dsh.recentCalls.at(-1).maxMessages, 80)
+
+  h.dsh.recentRecords = [
+    eventRecord('user/message', 20, {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '再检查一遍' }],
+    }),
+    eventRecord('assistant/message', 21, {
+      message: { content: [{ type: 'text', text: '已经检查完毕。' }] },
+    }),
+  ]
+  await h.bridge.handleMessage('42', '/current')
+  text = h.sent.at(-1).text
+  assert.match(text, /【最近对话】/)
+  assert.match(text, /你：再检查一遍/)
+  assert.match(text, /助手：已经检查完毕。/)
+  assert.doesNotMatch(text, /请继续修复/)
+  recent = h.bridge.snapshot('42').recent
+  assert.deepEqual(recent.messages.map(message => message.text), ['再检查一遍', '已经检查完毕。'])
+  assert.equal(h.dsh.recentCalls.at(-1).address.sessionId, 's-a2')
+})
+
+test('recent conversation pages backwards past tool-only assistant steps', async () => {
+  const h = makeHarness()
+  const latest = [
+    eventRecord('assistant/message', 400, { message: { content: [{ type: 'reasoning', text: 'hidden' }] } }),
+    eventRecord('assistant/message', 401, { message: { content: [{ type: 'tool-call' }] } }),
+  ]
+  const older = [
+    eventRecord('user/message', 100, {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '更早的问题' }],
+    }),
+    eventRecord('assistant/message', 110, {
+      message: { content: [{ type: 'text', text: '更早的回答' }] },
+    }),
+  ]
+  h.dsh.recentImpl = async request => {
+    if (request.beforeSeq === undefined) return { records: latest, hasMore: true, cursor: 500 }
+    return { records: older, hasMore: false, cursor: 500 }
+  }
+
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  const recent = h.bridge.snapshot('42').recent
+  assert.deepEqual(recent.messages.map(({ role, text }) => ({ role, text })), [
+    { role: 'user', text: '更早的问题' },
+    { role: 'assistant', text: '更早的回答' },
+  ])
+  assert.equal(h.dsh.recentCalls.length, 2)
+  assert.deepEqual(h.dsh.recentCalls[0], {
+    address: { kind: 'session', sessionId: 's-a2' },
+    maxMessages: 80,
+  })
+  assert.deepEqual(h.dsh.recentCalls[1], {
+    address: { kind: 'session', sessionId: 's-a2' },
+    maxMessages: 80,
+    beforeSeq: 400,
+    throughSeq: 500,
+  })
+})
+
+test('a failed recent read is reported and keeps the last readable exchange', async () => {
+  const h = makeHarness()
+  h.dsh.recentRecords = [
+    eventRecord('user/message', 1, {
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '已有内容' }],
+    }),
+    eventRecord('assistant/message', 2, {
+      message: { content: [{ type: 'text', text: '已有回答' }] },
+    }),
+  ]
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 2')
+  h.dsh.recentImpl = async () => {
+    const error = new Error('history unavailable')
+    error.code = 'session/unavailable'
+    throw error
+  }
+  await h.bridge.handleMessage('42', '/current')
+  const text = h.sent.at(-1).text
+  assert.match(text, /暂时无法读取最新内容，以下为上次读取的结果/)
+  assert.match(text, /你：已有内容/)
+  assert.match(text, /助手：已有回答/)
+  const recent = h.bridge.snapshot('42').recent
+  assert.equal(recent.error, true)
+  assert.equal(recent.messages.length, 2)
+
+  const fresh = makeHarness()
+  fresh.dsh.recentImpl = async () => { throw new Error('history unavailable') }
+  await fresh.bridge.handleMessage('42', '/workspace 1')
+  await fresh.bridge.handleMessage('42', '/use 2')
+  assert.match(fresh.sent.at(-1).text, /【最近对话】\n暂时无法读取最近对话。/)
 })

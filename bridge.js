@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   extractAssistantText,
+  extractRecentConversation,
   formatDisplayText,
   parseTelegramCommand,
   splitMessageText,
@@ -18,6 +19,13 @@ const MAX_WORKSPACES_SHOWN = 15
 const MAX_SESSIONS_SHOWN = 20
 const WAIT_SLICE_MS = 30_000
 const PROGRESS_AFTER_MS = 60_000
+const RECENT_MESSAGE_LIMIT = 4
+const RECENT_TEXT_LENGTH = 280
+const RECENT_PAGE_MESSAGES = 80
+const RECENT_MAX_PAGES = 3
+const RECENT_REQUEST_TIMEOUT_MS = 15_000
+const RECENT_FRESH_MS = 15_000
+const RECENT_ERROR_FRESH_MS = 30_000
 
 const HELP_TEXT = [
   'DSH 对话桥接',
@@ -26,7 +34,7 @@ const HELP_TEXT = [
   '/sessions — 查看当前工作区的对话',
   '/use <编号> — 选择当前工作区的某个对话',
   '/new [标题] — 在当前工作区新建并选择对话',
-  '/current — 查看当前工作区、对话和任务状态',
+  '/current — 查看当前工作区、对话、最近交流和任务状态',
   '/detach — 解除当前对话绑定',
   '/help — 查看这份帮助',
   '',
@@ -60,12 +68,16 @@ export class TelegramBridge {
     this.bindingByChat = new Map()
     this.labelsByChat = new Map()
     this.queues = new Map()
+    this.recentByChat = new Map()
+    this.recentRequests = new Map()
   }
 
   importState(value) {
     this.workspaceByChat.clear()
     this.bindingByChat.clear()
     this.labelsByChat.clear()
+    this.recentByChat.clear()
+    this.recentRequests.clear()
     if (!value || typeof value !== 'object') return
 
     const validChat = chatId => typeof chatId === 'string' && this.allowedSet.has(chatId)
@@ -132,16 +144,88 @@ export class TelegramBridge {
         running: this.#isRunning(sessionId),
       }
     }
+    if (sessionId && !this.disposed) {
+      const inFlight = this.recentRequests.get(chat)
+      if ((!inFlight || inFlight.sessionId !== sessionId) && !this.#recentFresh(chat, sessionId)) {
+        void this.refreshRecent(chat).catch(() => {})
+      }
+    }
+    const recent = sessionId ? this.#recentSnapshot(chat, sessionId) : null
     const queue = this.queues.get(chat)
     const pending = queue?.items.length ?? 0
     const active = queue?.running === true
-    return { workspace, session, pending, active, totalPending: pending + (active ? 1 : 0) }
+    return { workspace, session, recent, pending, active, totalPending: pending + (active ? 1 : 0) }
   }
 
   dispose() {
     this.disposed = true
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
+    this.recentByChat.clear()
+    this.recentRequests.clear()
+  }
+
+  async refreshRecent(chatId, { force = false } = {}) {
+    const chat = String(chatId ?? '')
+    if (this.disposed || !this.allowedSet.has(chat)) return null
+    const sessionId = this.bindingByChat.get(chat) ?? null
+    if (!sessionId) {
+      this.recentByChat.delete(chat)
+      return null
+    }
+    const inFlight = this.recentRequests.get(chat)
+    if (inFlight && inFlight.sessionId === sessionId && !force) return inFlight.promise
+    if (!force && this.#recentFresh(chat, sessionId)) return this.#recentSnapshot(chat, sessionId)
+
+    const previous = this.recentByChat.get(chat)
+    const cached = previous && previous.sessionId === sessionId ? previous : null
+    const request = { sessionId }
+    this.recentRequests.set(chat, request)
+    this.recentByChat.set(chat, {
+      sessionId,
+      messages: (cached?.messages ?? []).map(message => ({ ...message })),
+      fetchedAt: cached?.fetchedAt ?? 0,
+      loading: true,
+      error: false,
+    })
+    request.promise = (async () => {
+      try {
+        const messages = await this.#readRecentConversation(sessionId)
+        if (this.disposed || this.recentRequests.get(chat) !== request) {
+          return this.#recentSnapshot(chat, this.bindingByChat.get(chat) ?? sessionId)
+        }
+        if (this.bindingByChat.get(chat) !== sessionId) {
+          return this.#recentSnapshot(chat, this.bindingByChat.get(chat) ?? null)
+        }
+        this.recentByChat.set(chat, {
+          sessionId,
+          messages,
+          fetchedAt: Date.now(),
+          loading: false,
+          error: false,
+        })
+        return this.#recentSnapshot(chat, sessionId)
+      } catch (error) {
+        if (this.disposed || this.signal?.aborted || error?.name === 'AbortError') {
+          if (this.recentRequests.get(chat) === request) this.recentByChat.delete(chat)
+          return null
+        }
+        this.log('warn', `读取最近对话失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+        if (this.recentRequests.get(chat) === request) {
+          this.recentByChat.set(chat, {
+            sessionId,
+            messages: (cached?.messages ?? []).map(message => ({ ...message })),
+            fetchedAt: Date.now(),
+            loading: false,
+            error: true,
+          })
+        }
+        return this.#recentSnapshot(chat, this.bindingByChat.get(chat) ?? sessionId)
+      } finally {
+        if (this.recentRequests.get(chat) === request) this.recentRequests.delete(chat)
+      }
+    })()
+    return request.promise
   }
 
   async handleMessage(chatId, text, kind = 'text') {
@@ -310,6 +394,7 @@ export class TelegramBridge {
       const hadBinding = this.bindingByChat.has(chat)
       if (hadBinding) {
         this.bindingByChat.delete(chat)
+        this.#invalidateRecent(chat)
         const label = { ...(this.labelsByChat.get(chat) ?? {}) }
         delete label.sessionTitle
         this.labelsByChat.set(chat, label)
@@ -378,6 +463,95 @@ export class TelegramBridge {
     }
   }
 
+  #recentFresh(chat, sessionId) {
+    const cached = this.recentByChat.get(chat)
+    if (!cached || cached.sessionId !== sessionId || cached.loading) return false
+    const ttl = cached.error ? RECENT_ERROR_FRESH_MS : RECENT_FRESH_MS
+    return Date.now() - cached.fetchedAt < ttl
+  }
+
+  #invalidateRecent(chat) {
+    this.recentByChat.delete(chat)
+    this.recentRequests.delete(chat)
+  }
+
+  #recentSnapshot(chat, sessionId) {
+    const cached = this.recentByChat.get(chat)
+    if (!sessionId || !cached || cached.sessionId !== sessionId) return null
+    return {
+      messages: cached.messages.map(message => ({ ...message })),
+      loading: cached.loading === true,
+      error: cached.error === true,
+      fetchedAt: cached.fetchedAt || null,
+    }
+  }
+
+  async #readRecentConversation(sessionId) {
+    const collected = []
+    let beforeSeq = null
+    let cursor = null
+    let pages = 0
+    while (pages < RECENT_MAX_PAGES) {
+      const request = {
+        address: { kind: 'session', sessionId },
+        maxMessages: RECENT_PAGE_MESSAGES,
+      }
+      if (beforeSeq !== null) request.beforeSeq = beforeSeq
+      if (cursor !== null) request.throughSeq = cursor
+      const page = await this.ctx.sessionController.events(request, this.#requestSignal(RECENT_REQUEST_TIMEOUT_MS))
+      pages += 1
+      const records = Array.isArray(page?.records) ? page.records : []
+      if (records.length === 0) break
+      for (const record of records) collected.push(record)
+      const visible = extractRecentConversation(collected, {
+        limit: RECENT_MESSAGE_LIMIT,
+        maxChars: RECENT_TEXT_LENGTH,
+      })
+      if (visible.length >= RECENT_MESSAGE_LIMIT && visible.some(message => message.role === 'user')) return visible
+      if (page?.hasMore !== true) break
+      let oldestSeq = null
+      let newestSeq = null
+      for (const record of records) {
+        const event = record?.type === 'event' ? record.event : record?.event ?? record
+        const seq = Number(event?.seq)
+        if (!Number.isFinite(seq)) continue
+        if (oldestSeq === null || seq < oldestSeq) oldestSeq = seq
+        if (newestSeq === null || seq > newestSeq) newestSeq = seq
+      }
+      if (oldestSeq === null) break
+      beforeSeq = oldestSeq
+      if (Number.isFinite(page?.cursor)) cursor = page.cursor
+      else if (cursor === null && newestSeq !== null) cursor = newestSeq
+    }
+    return extractRecentConversation(collected, {
+      limit: RECENT_MESSAGE_LIMIT,
+      maxChars: RECENT_TEXT_LENGTH,
+    })
+  }
+
+  #recentConversationLines(recent) {
+    const lines = ['【最近对话】']
+    const messages = Array.isArray(recent?.messages) ? recent.messages : []
+    if (!recent) {
+      lines.push('暂时无法读取最近对话。')
+    } else if (recent.loading && messages.length === 0) {
+      lines.push('正在读取…')
+    } else if (recent.error && messages.length === 0) {
+      lines.push('暂时无法读取最近对话。')
+    } else {
+      if (recent.error) lines.push('暂时无法读取最新内容，以下为上次读取的结果：')
+      else if (recent.loading) lines.push('正在刷新，以下为上次读取的结果：')
+      if (messages.length === 0) {
+        lines.push('暂无可显示的文本消息。')
+      } else {
+        for (const message of messages) {
+          lines.push(`${message.role === 'assistant' ? '助手' : '你'}：${message.text}`)
+        }
+      }
+    }
+    return lines
+  }
+
   #requestSignal(timeoutMs) {
     const timeout = AbortSignal.timeout(timeoutMs)
     return typeof AbortSignal.any === 'function' ? AbortSignal.any([this.signal, timeout]) : timeout
@@ -428,6 +602,7 @@ export class TelegramBridge {
     this.workspaceByChat.delete(chat)
     this.bindingByChat.delete(chat)
     this.labelsByChat.delete(chat)
+    this.#invalidateRecent(chat)
     this.#clearPending(chat)
     this.onChange?.()
   }
@@ -439,6 +614,7 @@ export class TelegramBridge {
     if (!sessionId) return null
     if (!(workspace.sessionIds ?? []).includes(sessionId) || this.#archivedSet().has(sessionId)) {
       this.bindingByChat.delete(chat)
+      this.#invalidateRecent(chat)
       const label = { ...(this.labelsByChat.get(chat) ?? {}) }
       delete label.sessionTitle
       this.labelsByChat.set(chat, label)
@@ -465,7 +641,10 @@ export class TelegramBridge {
       bindingChanged = true
     }
     this.labelsByChat.set(chat, label)
-    if (previous !== workspace.id || bindingChanged) this.#clearPending(chat)
+    if (previous !== workspace.id || bindingChanged) {
+      this.#clearPending(chat)
+      this.#invalidateRecent(chat)
+    }
     this.onChange?.()
   }
 
@@ -489,6 +668,7 @@ export class TelegramBridge {
     const workspacePath = this.#workspacePath(workspace)
     if (workspacePath) label.workspacePath = workspacePath
     this.labelsByChat.set(chat, label)
+    this.#invalidateRecent(chat)
     this.#clearPending(chat)
     this.onChange?.()
     await this.#safeSend(chat, [
@@ -500,6 +680,8 @@ export class TelegramBridge {
       `工作区：${formatDisplayText(workspace.title, 80, workspace.id)}${workspacePath ? `（${formatDisplayText(workspacePath, 100)}）` : ''}`,
       `对话：${formatDisplayText(choice.title, 80, choice.id)}`,
       choice.running ? '状态：执行中（新消息会排队）' : '状态：空闲',
+      '',
+      ...this.#recentConversationLines(await this.refreshRecent(chat)),
       '',
       '现在直接发送文字，就会交给这个 DSH 对话继续任务。',
       '/current 查看两个上下文 · /sessions 切换对话 · /detach 解除绑定。',
@@ -622,6 +804,7 @@ export class TelegramBridge {
     const pending = (queue?.items.length ?? 0) + (queue?.running ? 1 : 0)
     lines.push(`对话：${formatDisplayText(title, 80)}`, `状态：${running ? '执行中' : '空闲'}`)
     if (pending > 0) lines.push(`队列：${pending} 条`)
+    lines.push('', ...this.#recentConversationLines(await this.refreshRecent(chat, { force: true })))
     lines.push('直接发送文字即可继续任务；/sessions 切换对话，/detach 解除绑定。')
     return lines.join('\n')
   }
@@ -697,6 +880,7 @@ export class TelegramBridge {
       mode: 'queue',
       content: [{ type: 'text', text: item.text }],
     }, this.#requestSignal(20_000))
+    this.#invalidateRecent(chat)
 
     await this.#safeSend(chat, `⏳ 已交给「${formatDisplayText(item.sessionTitle, 60, sessionId)}」处理，完成后会在这里回复。`)
     const startedAt = Date.now()
@@ -746,6 +930,7 @@ export class TelegramBridge {
           await this.#safeSend(chat, '对话已完成本轮处理，但没有返回可发送的文本内容。')
         }
         await this.#refreshBindingTitle(chat, sessionId)
+        this.#invalidateRecent(chat)
         return
       }
 
