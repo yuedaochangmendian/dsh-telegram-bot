@@ -10,7 +10,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import nodePath from 'node:path'
 import { ChatQueue } from './chat-queue.js'
+import { ChoiceCards } from './callback-cards.js'
 import { Semaphore } from './semaphore.js'
+import { takeFileSnapshot } from './file-snapshot.js'
 import {
   MAX_TELEGRAM_DOCUMENT_BYTES,
   MAX_TELEGRAM_DOWNLOAD_BYTES,
@@ -36,6 +38,9 @@ const RECENT_FRESH_MS = 15_000
 const RECENT_ERROR_FRESH_MS = 30_000
 const MAX_TURN_FILES = 10
 const MAX_TURN_FILE_NOTICES = 5
+const FILE_DELIVERY_UNCONFIRMED = '⚠️ 文件发送结果未确认，请先在 Telegram 核对，不要重复发送。'
+const FILE_DELIVERY_CHANGED = '文件在发送前发生变化，未发送。'
+const FILE_DELIVERY_CANCELLED = '插件已停用，文件发送已取消。'
 const TURN_FILES_PAGE_MESSAGES = 80
 const TURN_FILES_MAX_PAGES = 6
 const TURN_FILES_REQUEST_TIMEOUT_MS = 15_000
@@ -115,6 +120,7 @@ export class TelegramBridge {
     signal,
     queueLimit = 12,
     fileTransfers = new Semaphore(MAX_CONCURRENT_FILE_TRANSFERS),
+    choiceCards = new ChoiceCards(),
   }) {
     this.ctx = ctx
     this.allowedSet = allowedSet
@@ -123,7 +129,7 @@ export class TelegramBridge {
     this.downloadFile = downloadFile
     this.onChange = onChange
     this.log = log
-    this.signal = signal
+    this.signal = signal ?? new AbortController().signal
     this.queueLimit = queueLimit
     this.disposed = false
     this.workspaceByChat = new Map()
@@ -133,6 +139,7 @@ export class TelegramBridge {
     this.recentByChat = new Map()
     this.recentRequests = new Map()
     this.fileTransfers = fileTransfers
+    this.choiceCards = choiceCards
   }
 
   importState(value) {
@@ -141,6 +148,7 @@ export class TelegramBridge {
     this.labelsByChat.clear()
     this.recentByChat.clear()
     this.recentRequests.clear()
+    this.choiceCards.dispose()
     if (!value || typeof value !== 'object') return
 
     const validChat = chatId => typeof chatId === 'string' && this.allowedSet.has(chatId)
@@ -322,6 +330,46 @@ export class TelegramBridge {
       const text = typeof data === 'string' ? data : ''
       if (text === 'wslist') {
         await this.#sendWorkspaceList(chat)
+        return true
+      }
+      if (text.startsWith('v2:')) {
+        const { card, option, code: refusal } = this.choiceCards.claim(chat, text)
+        if (refusal) {
+          await this.#safeSend(chat, refusal === 'choice_expired'
+            ? '按钮已过期或处理过，请重新打开列表。' : '按钮已失效，请重新打开列表。')
+          return true
+        }
+        const claim = { card, option }
+        try {
+          if (claim.card.kind === 'workspaces') {
+            const workspace = this.#allWorkspaces().find(item => item.id === claim.option.id)
+            this.choiceCards.supersede(chat, 'workspaces')
+            if (!workspace) throw Object.assign(new Error('工作区不可用。'), { code: 'choice_expired' })
+            this.choiceCards.settle(claim.card.nonce)
+            this.#setWorkspace(chat, workspace)
+            await this.#sendSessionList(chat, `已选择工作区：${formatDisplayText(workspace.title, 60, workspace.id)}`)
+          } else if (claim.card.kind === 'sessions') {
+            this.choiceCards.supersede(chat, 'sessions')
+            const current = this.#currentWorkspace(chat)
+            if (!current || current.id !== claim.option.workspaceId) {
+              this.choiceCards.settle(claim.card.nonce)
+              throw Object.assign(new Error('当前工作区已切换。'), { code: 'choice_expired' })
+            }
+            const summaries = await this.#summaries()
+            const summariesArchive = this.#archivedSet()
+            const choices = this.#sessionChoices(current, summaries, summariesArchive)
+            const claimedSessionId = String(claim.option.id)
+            const choice = choices.find(candidate => String(candidate.id) === claimedSessionId)
+            if (!choice) {
+              this.choiceCards.settle(claim.card.nonce)
+              throw Object.assign(new Error('对话不可用。'), { code: 'choice_expired' })
+            }
+            this.choiceCards.settle(claim.card.nonce)
+            await this.#bindSession(chat, current, choice)
+          } else throw Object.assign(new Error('按钮不支持。'), { code: 'choice_invalid' })
+        } finally {
+          this.choiceCards.settle(claim.card.nonce)
+        }
         return true
       }
       if (text.startsWith('ws:') || text.startsWith('ws@') || text.startsWith('ws#')) {
@@ -760,8 +808,11 @@ export class TelegramBridge {
       notices.push(`超过单轮发送上限，另有 ${files.length - MAX_TURN_FILES} 个文件未发送`)
     }
     for (const file of files.slice(0, MAX_TURN_FILES)) {
+      if (this.disposed || this.signal.aborted) break
       const filename = nodePath.basename(file.filePath)
       const displayName = formatDisplayText(filename, 80, '文件')
+      let snapshot = null
+      let stage = 'snapshot'
       try {
         const info = await stat(file.filePath)
         if (!info.isFile()) {
@@ -772,15 +823,41 @@ export class TelegramBridge {
           notices.push(`「${displayName}」超过 Telegram 的 50 MB 上限`)
           continue
         }
-        await this.#withFileTransfer(() => this.sendDocument(
+        stage = 'snapshot'
+        snapshot = await this.#withFileTransfer(() => takeFileSnapshot(file.filePath, { signal: this.signal }))
+        if (this.disposed || this.signal.aborted) throw Object.assign(new Error('发送已取消。'), {
+          code: 'file_delivery_cancelled', deliveryOutcome: 'not_sent',
+        })
+        stage = 'send'
+        const sent = await this.#withFileTransfer(() => this.sendDocument(
           chat,
-          { filename, path: file.filePath },
+          { filename, path: snapshot.path, size: snapshot.size, snapshot: true },
           file.description || '',
           this.signal,
         ))
+        const messageId = Number(sent?.message_id)
+        if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+          throw Object.assign(new Error('Telegram 未确认文档回执。'), {
+            code: 'file_delivery_unconfirmed', deliveryOutcome: 'unknown',
+          })
+        }
       } catch (error) {
-        this.log('warn', `发送对话文件失败（${error?.code ?? error?.name ?? 'unknown'}）`)
-        notices.push(`「${displayName}」发送失败`)
+        const uncertain = stage === 'send' && error?.deliveryOutcome !== 'not_sent'
+        const cancelled = this.disposed || this.signal.aborted
+        const code = cancelled ? 'file_delivery_cancelled'
+          : uncertain ? 'file_delivery_unconfirmed'
+          : error?.code === 'file_too_large' ? 'file_too_large'
+            : ['file_changed', 'file_unavailable', 'file_not_regular'].includes(error?.code) ? error.code : 'file_delivery_failed'
+        this.log('warn', `发送对话文件${uncertain ? '结果未确认' : '失败'}（${code}）`)
+        if (cancelled) notices.push(`「${displayName}」${uncertain ? FILE_DELIVERY_UNCONFIRMED : FILE_DELIVERY_CANCELLED}`)
+        else if (uncertain) notices.push(`「${displayName}」${FILE_DELIVERY_UNCONFIRMED}`)
+        else if (code === 'file_too_large') notices.push(`「${displayName}」超过 Telegram 的 50 MB 上限`)
+        else if (code === 'file_changed') notices.push(`「${displayName}」${FILE_DELIVERY_CHANGED}`)
+        else notices.push(`「${displayName}」发送失败`)
+      } finally {
+        await snapshot?.dispose().catch(error => {
+          this.log('warn', `清理文件快照失败（${error?.code ?? error?.name ?? 'unknown'}）`)
+        })
       }
     }
     if (notices.length > 0) {
@@ -828,6 +905,7 @@ export class TelegramBridge {
         && summary.origin !== 'side')
       .map(summary => ({
         id: summary.sessionId,
+        workspaceId: workspace.id,
         title: this.#sessionTitle(summary),
         running: Boolean(summary.running) || this.#isRunning(summary.sessionId),
         updatedAt: Number(summary.updatedAt) || 0,
@@ -939,15 +1017,18 @@ export class TelegramBridge {
   async #sendWorkspaceList(chat) {
     const workspaces = this.#allWorkspaces()
     if (workspaces.length === 0) {
+      this.choiceCards.supersede(chat, 'workspaces')
       await this.#safeSend(chat, '还没有可用工作区。请先在 DSH 中创建或添加工作区。')
       return
     }
+    this.choiceCards.supersede(chat, 'workspaces')
     const summaries = await this.#summaries()
     const archived = this.#archivedSet()
     const currentId = this.workspaceByChat.get(chat)
     const shown = workspaces.slice(0, MAX_WORKSPACES_SHOWN)
     const lines = ['选择工作区（点击按钮，或发送 /workspace 编号）：']
     const keyboard = []
+    const card = this.choiceCards.publish(chat, 'workspaces', shown.map(workspace => ({ id: workspace.id })))
     for (let index = 0; index < shown.length; index++) {
       const workspace = shown[index]
       const count = this.#sessionChoices(workspace, summaries, archived).length
@@ -955,7 +1036,7 @@ export class TelegramBridge {
       lines.push(`${workspace.id === currentId ? '●' : '○'} ${index + 1}. ${formatDisplayText(workspace.title, 48, workspace.id)} · ${count} 个对话${path ? ` · ${formatDisplayText(path, 60)}` : ''}`)
       keyboard.push([{
         text: `${workspace.id === currentId ? '✓ ' : ''}${index + 1}. ${formatDisplayText(workspace.title, 36, workspace.id)}`,
-        callback_data: callbackToken('ws', workspace.id),
+        callback_data: card.callback(index),
       }])
     }
     if (workspaces.length > shown.length) {
@@ -964,10 +1045,12 @@ export class TelegramBridge {
     const current = workspaces.find(workspace => workspace.id === currentId)
     lines.push('', `当前工作区：${current ? formatDisplayText(current.title, 60, current.id) : '未选择'}`)
     keyboard.push([{ text: '刷新列表', callback_data: 'wslist' }])
-    await this.#safeSend(chat, lines.join('\n'), { reply_markup: { inline_keyboard: keyboard } })
+    const sent = await this.#safeSend(chat, lines.join('\n'), { reply_markup: { inline_keyboard: keyboard } })
+    if (!sent) card.discard()
   }
 
   async #sessionListPayload(chat, workspace, prefix) {
+    this.choiceCards.supersede(chat, 'sessions')
     const summaries = await this.#summaries()
     const choices = this.#sessionChoices(workspace, summaries, this.#archivedSet())
     const currentId = this.bindingByChat.get(chat)
@@ -994,22 +1077,30 @@ export class TelegramBridge {
       : '当前未选择对话')
     lines.push('此处选择的是要续写的 DSH 对话；Telegram 聊天仍是当前这个私聊。')
     lines.push('点击按钮或发送 /use 编号选择；/new [标题] 新建；/current 查看状态。')
+    const card = this.choiceCards.publish(chat, 'sessions', shown.map(choice => ({
+      id: choice.id, workspaceId: workspace.id,
+    })))
     const keyboard = shown.map((choice, index) => [{
       text: `${choice.id === currentId ? '✓ ' : ''}${index + 1}. ${formatDisplayText(choice.title, 36)}${choice.running ? ' · 运行中' : ''}`,
-      callback_data: callbackToken('ss', choice.id),
+      callback_data: card.callback(index),
     }])
     keyboard.push([{ text: '← 切换工作区', callback_data: 'wslist' }])
-    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard } }
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboard }, card }
   }
 
   async #sendSessionList(chat, prefix) {
     const workspace = this.#currentWorkspace(chat)
     if (!workspace) {
+      if (this.choiceCards.supersede(chat, 'sessions')) {
+        await this.#safeSend(chat, '按钮已过期。发送 /workspaces 重新选择工作区。')
+        return
+      }
       await this.#safeSend(chat, '还没有选择工作区。发送 /workspaces 查看并选择。')
       return
     }
     const payload = await this.#sessionListPayload(chat, workspace, prefix)
-    await this.#safeSend(chat, payload.text, { reply_markup: payload.reply_markup })
+    const sent = await this.#safeSend(chat, payload.text, { reply_markup: payload.reply_markup })
+    if (!sent) payload.card.discard()
   }
 
   async #currentSummary(chat) {
@@ -1451,6 +1542,11 @@ export class TelegramBridge {
     if (error?.code === 'session/writer-held') return '这个对话当前被另一个 Host 进程占用，暂时无法继续。'
     if (error?.code === 'session/agent-busy') return '这个对话暂时无法接受新消息，请稍后重试。'
     if (error?.code === 'session/attachment-invalid') return '文件未能附加到所选对话；可能超过 DSH 限制或当前模型不接受附件。'
+    if (error?.code === 'choice_busy') return '这个选项正在处理中，请稍候，不要重复点击。'
+    if (error?.code === 'choice_invalid' || error?.code === 'choice_expired') return '按钮已过期或选项已变化，请重新打开列表。'
+    if (error?.code === 'choice_busy') return '这个选项正在处理中，请稍候，不要重复点击。'
+    if (error?.code === 'choice_invalid') return '这个按钮已失效，请重新打开列表。'
+    if (error?.code === 'choice_expired') return '按钮已过期或选项已变化，请重新打开列表。'
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return 'DSH 操作超时，请稍后重试。'
     return formatDisplayText(error?.message, 180, 'DSH 服务暂时不可用，请稍后重试。')
   }

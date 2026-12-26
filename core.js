@@ -48,7 +48,10 @@ export class TelegramApiError extends Error {
     this.code = options.code ?? 0
     this.fatal = options.fatal === true
     this.network = options.network === true
-    this.retryAfterMs = options.retryAfterMs ?? null
+    this.deliveryOutcome = options.deliveryOutcome ?? 'not_sent'
+    // Automatic retry is not supported for a write: Telegram may have accepted
+    // it even when the response never reached this process.
+    this.retryAfterMs = options.deliveryOutcome === 'unknown' ? null : (options.retryAfterMs ?? null)
   }
 }
 
@@ -868,7 +871,7 @@ function telegramDocumentForm(chatId, filename, data, caption) {
   return { contentType, body: Buffer.concat([prefix, data, suffix]) }
 }
 
-async function telegramDocumentFormFromPath(chatId, filename, filePath, caption) {
+async function telegramDocumentFormFromPath(chatId, filename, filePath, caption, expectedSize) {
   let info
   try {
     info = await stat(filePath)
@@ -879,6 +882,9 @@ async function telegramDocumentFormFromPath(chatId, filename, filePath, caption)
   if (info.size > MAX_TELEGRAM_DOCUMENT_BYTES) {
     throw new TelegramApiError('文件超过 Telegram 的 50 MB 上限，无法发送。', { code: 0 })
   }
+  if (expectedSize !== undefined && info.size !== expectedSize) {
+    throw new TelegramApiError('文件在交付前发生变化，未发送。', { code: 0 })
+  }
   const { contentType, prefix, suffix } = telegramDocumentEnvelope(chatId, filename, caption)
   const body = Buffer.allocUnsafe(prefix.length + info.size + suffix.length)
   prefix.copy(body, 0)
@@ -886,13 +892,13 @@ async function telegramDocumentFormFromPath(chatId, filename, filePath, caption)
   try {
     handle = await open(filePath, 'r')
     let position = 0
-    let offset = prefix.length
+    let bufferOffset = prefix.length
     let remaining = info.size
     while (remaining > 0) {
-      const { bytesRead } = await handle.read(body, offset, Math.min(remaining, 1024 * 1024), position)
+      const { bytesRead } = await handle.read(body, bufferOffset, Math.min(remaining, 1024 * 1024), position)
       if (bytesRead <= 0) throw new Error('short read')
       position += bytesRead
-      offset += bytesRead
+      bufferOffset += bytesRead
       remaining -= bytesRead
     }
   } catch {
@@ -901,6 +907,9 @@ async function telegramDocumentFormFromPath(chatId, filename, filePath, caption)
     if (handle) await handle.close().catch(() => {})
   }
   suffix.copy(body, prefix.length + info.size)
+  if (expectedSize !== undefined && await stat(filePath).then(after => after.isFile() && after.size === expectedSize, () => false) !== true) {
+    throw new TelegramApiError('文件在交付前发生变化，未发送。', { code: 0 })
+  }
   return { contentType, body }
 }
 
@@ -915,9 +924,14 @@ export function createTelegramApi(token, options = {}) {
 
   async function call(method, payload, signal, timeoutMs, multipart = null) {
     if (!token || typeof token !== 'string') {
-      throw new TelegramApiError('未配置 Bot Token。', { code: 0 })
+      throw new TelegramApiError('未配置 Bot Token。', { code: 0, deliveryOutcome: 'not_sent' })
     }
-    if (signal?.aborted) throw new TelegramAbortError()
+    // Guard writes made through this API object. Text Markdown fallback
+    // remains deliberate, based on a definite formatting rejection.
+    const creatingMessage = ['sendMessage', 'sendDocument'].includes(method)
+    if (signal?.aborted) {
+      throw new TelegramAbortError()
+    }
 
     const controller = new AbortController()
     let timedOut = false
@@ -932,18 +946,31 @@ export function createTelegramApi(token, options = {}) {
     let data = null
     try {
       response = await fetchImpl(`${TELEGRAM_BOT_API}/bot${token}/${method}`, {
+        ...(creatingMessage ? { redirect: 'error' } : {}),
         method: 'POST',
         headers: { 'content-type': multipart?.contentType ?? 'application/json' },
         body: multipart?.body ?? JSON.stringify(payload ?? {}),
         signal: controller.signal,
       })
+      if (creatingMessage && response?.redirected === true) {
+        throw new TelegramApiError('发送结果未确认，请先在 Telegram 核对。', {
+          code: 0, deliveryOutcome: 'unknown',
+        })
+      }
       data = await response.json().catch(() => null)
     } catch {
-      if (signal?.aborted) throw new TelegramAbortError()
-      if (timedOut) {
-        throw new TelegramApiError('连接 Telegram 超时，请检查网络或代理设置。', { code: 0, network: true })
+      const outcome = creatingMessage ? 'unknown' : 'not_sent'
+      if (signal?.aborted) {
+        const error = new TelegramAbortError()
+        error.deliveryOutcome = outcome
+        throw error
       }
-      throw new TelegramApiError('无法连接 Telegram Bot API，请检查网络或代理设置。', { code: 0, network: true })
+      if (timedOut) {
+        throw new TelegramApiError('连接 Telegram 超时，发送结果未确认，请先在 Telegram 核对。',
+          { code: 0, network: true, deliveryOutcome: outcome })
+      }
+      throw new TelegramApiError('无法连接 Telegram Bot API，请检查网络或代理设置。',
+        { code: 0, network: true, deliveryOutcome: outcome })
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', forwardAbort)
@@ -952,7 +979,24 @@ export function createTelegramApi(token, options = {}) {
     if (!response.ok || !data || data.ok !== true) {
       const code = Number(data?.error_code) || response.status
       const retryAfter = Number(data?.parameters?.retry_after)
-      throw publicTelegramError(code, typeof data?.description === 'string' ? data.description : '', retryAfter, token)
+      const error = publicTelegramError(code, typeof data?.description === 'string' ? data.description : '', retryAfter, token)
+      if (creatingMessage) {
+        // Only an explicit API rejection of this attempt is known not to have
+        // delivered. Redirects, invalid 2xx replies and network failures are not.
+        const definiteApiRefusal = Number.isInteger(code) && code >= 400 && code < 500
+          && data.ok === false && Number(data.error_code) === code
+        error.deliveryOutcome = definiteApiRefusal ? 'not_sent' : 'unknown'
+        error.retryAfterMs = null
+      }
+      throw error
+    }
+    if (creatingMessage && method === 'sendMessage') {
+      const messageId = Number(data.result?.message_id)
+      if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+        throw new TelegramApiError('Telegram 未确认消息回执，请先核对是否已送达。', {
+          code: 0, deliveryOutcome: 'unknown',
+        })
+      }
     }
     return data.result
   }
@@ -1050,6 +1094,10 @@ export function createTelegramApi(token, options = {}) {
       if (!file || typeof file.filename !== 'string' || (!hasData && !hasPath)) {
         throw new TelegramApiError('文件内容无效。', { code: 0 })
       }
+      if (file.size !== undefined && (!Number.isSafeInteger(file.size) || file.size < 0
+        || (hasData && file.size !== (Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data)).length))) {
+        throw new TelegramApiError('文件在交付前发生变化，未发送。', { code: 0 })
+      }
       const filename = cleanText(
         file.filename.replace(/[\r\n"\\/]+/g, '_').trim() || 'file',
         160,
@@ -1062,9 +1110,50 @@ export function createTelegramApi(token, options = {}) {
         }
         multipart = telegramDocumentForm(chatId, filename, data, telegramCaption(caption))
       } else {
-        multipart = await telegramDocumentFormFromPath(chatId, filename, file.path, telegramCaption(caption))
+        if (file.snapshot !== true) {
+          if (file.size !== undefined) {
+            const info = await stat(file.path).catch(() => null)
+            if (!info?.isFile() || info.size !== file.size) {
+              throw new TelegramApiError('文件在交付前发生变化，未发送。', { code: 0 })
+            }
+          }
+          multipart = await telegramDocumentFormFromPath(chatId, filename, file.path, telegramCaption(caption))
+        } else {
+          if (signal?.aborted) {
+            const error = new TelegramAbortError()
+            error.deliveryOutcome = 'not_sent'
+            throw error
+          }
+          const { contentType, prefix, suffix } = telegramDocumentEnvelope(chatId, filename, telegramCaption(caption))
+          const info = await stat(file.path).catch(() => null)
+          if (!info?.isFile() || !Number.isSafeInteger(file.size) || file.size !== info.size) {
+            throw new TelegramApiError('文件在交付前发生变化，未发送。', { code: 0 })
+          }
+          const body = Buffer.allocUnsafe(prefix.length + info.size + suffix.length)
+          prefix.copy(body, 0)
+          let reader = null
+          let offset = 0
+          try {
+            reader = await open(file.path, 'r')
+            while (offset < info.size) {
+              const { bytesRead } = await reader.read(body, prefix.length + offset, info.size - offset, offset)
+              if (bytesRead === 0) throw new Error('short read')
+              offset += bytesRead
+            }
+          } catch {
+            throw new TelegramApiError('文件读取失败，请稍后重试。', { code: 0 })
+          } finally { await reader?.close().catch(() => {}) }
+          suffix.copy(body, prefix.length + info.size)
+          multipart = { contentType, body }
+        }
       }
-      return call('sendDocument', null, signal, 180000, multipart)
+      const sent = await call('sendDocument', null, signal, 180000, multipart)
+      const messageId = Number(sent?.message_id)
+      if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+        throw new TelegramApiError('Telegram 未确认文档回执，请先核对是否已收到。',
+          { code: 0, deliveryOutcome: 'unknown' })
+      }
+      return sent
     },
     answerCallbackQuery(callbackQueryId, signal, text) {
       return call('answerCallbackQuery', {

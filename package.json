@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-telegram-bot",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "Adds a Telegram entry to the DSH left sidebar for allowlisted private-chat messaging through a Bot Token stored in the DSH credential store.",
   "repository": {
     "type": "git",
@@ -27,6 +27,8 @@
     "index.js",
     "core.js",
     "bridge.js",
+    "callback-cards.js",
+    "file-snapshot.js",
     "chat-queue.js",
     "semaphore.js",
     "proxy.js",

@@ -201,10 +201,10 @@ function makeHarness(dsh = new FakeDsh(), options = {}) {
     }),
     onChange: () => { changes += 1 },
     log: () => {},
-    signal: controller.signal,
+    signal: options.signal ?? controller.signal,
     queueLimit: options.queueLimit ?? 12,
   })
-  return { dsh, bridge, sent, documents, downloads, changes: () => changes, controller }
+  return { dsh, bridge, sent, documents, downloads, changes: () => changes, controller, signal: bridge.signal }
 }
 
 test('selecting a workspace and conversation from Telegram continues that DSH conversation', async () => {
@@ -215,18 +215,21 @@ test('selecting a workspace and conversation from Telegram continues that DSH co
   assert.match(h.sent[0].text, /1\. Alpha · 2 个对话/)
   assert.match(h.sent[0].text, /2\. Beta · 2 个对话/)
   const workspaceKeyboard = h.sent[0].extra.reply_markup.inline_keyboard
-  assert.deepEqual(workspaceKeyboard[0][0], { text: '1. Alpha', callback_data: 'ws:ws-a' })
-  assert.deepEqual(workspaceKeyboard[1][0], { text: '2. Beta', callback_data: 'ws:ws-b' })
+  assert.equal(workspaceKeyboard[0][0].text, '1. Alpha')
+  assert.equal(workspaceKeyboard[1][0].text, '2. Beta')
+  assert.match(workspaceKeyboard[0][0].callback_data, /^v2:[0-9a-f-]{36}:0$/)
+  assert.equal(workspaceKeyboard[0][0].callback_data.split(':').slice(0, 2).join(':'),
+    workspaceKeyboard[1][0].callback_data.split(':').slice(0, 2).join(':'))
 
-  await h.bridge.handleCallback('42', 'ws:ws-b')
+  await h.bridge.handleCallback('42', workspaceKeyboard[1][0].callback_data)
   assert.match(h.sent.at(-1).text, /工作区「Beta」的对话/)
   assert.match(h.sent.at(-1).text, /1\. Beta 对话/)
   assert.match(h.sent.at(-1).text, /2\. 旧对话/)
   const sessionKeyboard = h.sent.at(-1).extra.reply_markup.inline_keyboard
-  assert.deepEqual(sessionKeyboard[0][0].callback_data, 'ss:s-b1')
+  assert.match(sessionKeyboard[0][0].callback_data, /^v2:.*:0$/)
   assert.equal(sessionKeyboard.at(-1)[0].callback_data, 'wslist')
 
-  await h.bridge.handleCallback('42', 'ss:s-b1')
+  await h.bridge.handleCallback('42', sessionKeyboard[0][0].callback_data)
   assert.match(h.sent.at(-1).text, /已选择 DSH 对话/)
   assert.match(h.sent.at(-1).text, /【Telegram 聊天】/)
   assert.match(h.sent.at(-1).text, /聊天 ID：42/)
@@ -310,7 +313,7 @@ test('numbered commands select workspaces, select sessions, create a title, and 
   assert.match(h.sent.at(-1).text, /需要你在 DSH 中确认/)
 })
 
-test('long IDs use stable hash callbacks that select the intended workspace and conversation', async () => {
+test('long IDs use bounded display callbacks that select the intended workspace and conversation', async () => {
   const dsh = new FakeDsh()
   const longWorkspaceId = `w-${'x'.repeat(70)}`
   const longSessionId = `s-${'y'.repeat(70)}`
@@ -328,14 +331,16 @@ test('long IDs use stable hash callbacks that select the intended workspace and 
 
   await h.bridge.handleMessage('42', '/workspaces')
   const workspaceButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
-  assert.match(workspaceButton, /^ws@[A-Za-z0-9_-]{16}$/)
+  assert.match(workspaceButton, /^v2:[0-9a-f-]{36}:0$/)
   await h.bridge.handleCallback('42', workspaceButton)
   const sessionButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
-  assert.match(sessionButton, /^ss@[A-Za-z0-9_-]{16}$/)
+  assert.match(sessionButton, /^v2:[0-9a-f-]{36}:0$/)
   await h.bridge.handleCallback('42', sessionButton)
   assert.equal(h.bridge.snapshot('42').session.id, longSessionId)
   await h.bridge.handleCallback('42', 'ss#1')
   assert.match(h.sent.at(-1).text, /按钮已过期/)
+  await h.bridge.handleCallback('42', workspaceButton)
+  assert.match(h.sent.at(-1).text, /按钮已失效，请重新打开列表/)
 })
 
 test('long ID hash callbacks stay bound to the same session after the list reorders', async () => {
@@ -359,7 +364,7 @@ test('long ID hash callbacks stay bound to the same session after the list reord
   const workspaceButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
   await h.bridge.handleCallback('42', workspaceButton)
   const firstButton = h.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data
-  assert.match(firstButton, /^ss@/)
+  assert.match(firstButton, /^v2:/)
 
   dsh.summaries[0].updatedAt = 100
   dsh.summaries[1].updatedAt = 300
@@ -1034,6 +1039,47 @@ test('completed prompt sends presented and workspace-linked local files once as 
   assert.equal(h.documents.some(document => document.content === '外部内容'), false)
   assert.deepEqual(h.documents.map(document => document.caption), ['最终报告说明', ''])
   assert.equal(h.documents.every(document => document.chatId === '42'), true)
+})
+
+test('an outbound file uses a private copy, survives its live rewrite, and is cleaned after one confirmed upload', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh telegram frozen '))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const live = path.join(dir, 'live.txt')
+  await writeFile(live, 'captured before send')
+  const sent = []
+  let signalInUse = null
+  const h = makeHarness(new FakeDsh(), {
+    sendDocument: async (chatId, file, caption, signal) => {
+      assert.equal(file.snapshot, true)
+      assert.notEqual(file.path, live)
+      signalInUse = signal
+      await writeFile(live, 'changed by the assistant during upload')
+      sent.push({ file, content: await readFile(file.path, 'utf8') })
+      return { message_id: 73, date: 1700000000 }
+    },
+  })
+  h.dsh.environments.set('env-a', dir)
+  h.dsh.waitImpl = async request => {
+    const seq = (h.dsh.seqBySession.get(request.sessionId) ?? 0) + 1
+    h.dsh.seqBySession.set(request.sessionId, seq)
+    return {
+      reason: 'idle', state: { cursor: seq },
+      output: { records: [assistantRecord(3, `[文件](<${live}>)`)] },
+    }
+  }
+  await h.bridge.handleMessage('42', '/workspace 1')
+  await h.bridge.handleMessage('42', '/use 1')
+  await h.bridge.handleMessage('42', '准备文件')
+  await waitFor(() => signalInUse !== null)
+  assert.equal(signalInUse, h.signal)
+  await waitFor(() => h.bridge.snapshot('42').active === false)
+  await waitFor(async () => {
+    try { await readFile(sent[0]?.file.path ?? ''); return false } catch { return true }
+  })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].content, 'captured before send')
+  assert.equal(sent[0].file.size, Buffer.byteLength('captured before send'))
+  assert.equal(h.sent.some(message => message.text.includes('未确认')), false)
 })
 
 test('missing presented files are reported without blocking the reply', async () => {

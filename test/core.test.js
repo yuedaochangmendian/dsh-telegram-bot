@@ -7,6 +7,7 @@ import {
   MAX_TELEGRAM_DOWNLOAD_BYTES,
   TELEGRAM_PRIVATE_CHAT_SCOPE,
   TelegramApiError,
+  TelegramAbortError,
   createTelegramApi,
   extractAssistantText,
   extractAssistantFileLinks,
@@ -692,4 +693,80 @@ test('Telegram errors are safe, actionable, and never quote the token', async ()
     assert.equal(error.message.includes(token), false)
     return true
   })
+})
+
+test('write calls distinguish explicit refusals from uncertain Telegram delivery', async () => {
+  const token = '123456:secretTOKEN'
+  const result = { message_id: 91, date: 1700000000 }
+  const apiWith = fetchImpl => createTelegramApi(token, { fetchImpl })
+  const response = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload })
+  const rejection = (status, data) => apiWith(async () => response(status, data))
+  const document = { filename: 'report.txt', data: Buffer.from('report') }
+  const refusal = apiWith(async () => response(400, { ok: false, error_code: 400, description: 'Bad Request: test refusal' }))
+  await assert.rejects(refusal.sendMessage('42', 'text'), error => error.deliveryOutcome === 'not_sent')
+  await assert.rejects(refusal.sendDocument('42', document), error => error.deliveryOutcome === 'not_sent')
+  const writeApi = rejection(429, { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 1 } })
+  await assert.rejects(writeApi.sendDocument('42', document), error => {
+    assert.equal(error.deliveryOutcome, 'not_sent')
+    assert.equal(error.retryAfterMs, null)
+    return true
+  })
+
+  for (const method of ['sendMessage', 'sendDocument']) {
+    let count = 0
+    const send = method === 'sendMessage' ? (api, signal) => api.sendMessage('42', 'text', signal)
+      : (api, signal) => api.sendDocument('42', document, '', signal)
+    const transport = apiWith(async () => { count += 1; throw new TypeError('connection reset') })
+    await assert.rejects(send(transport), error => error instanceof TelegramApiError
+      && error.network && error.deliveryOutcome === 'unknown' && error.message.includes('429') === false)
+    assert.equal(count, 1)
+    const malformed = rejection(200, { ok: true, result: { date: 1700000000 } })
+    await assert.rejects(send(malformed), error => error instanceof TelegramApiError && error.deliveryOutcome === 'unknown')
+    const gateway = rejection(502, { ok: false, error_code: 502, description: 'Bad Gateway' })
+    await assert.rejects(send(gateway), error => error.deliveryOutcome === 'unknown' && error.retryAfterMs === null)
+    if (method === 'sendMessage') {
+      const badText = apiWith(async () => response(200, { ok: true, result: { message_id: 'integer required' } }))
+      await assert.rejects(badText.sendMessage('42', 'text'),
+        error => error.deliveryOutcome === 'unknown' && error.message.includes('回执'))
+    }
+    await assert.rejects(send(apiWith(async (url, init) => {
+      assert.equal(init.redirect, 'error')
+      throw new TypeError('redirect refused by fetch')
+    })), error => error.deliveryOutcome === 'unknown')
+    const redirectResponse = response(200, { ok: true, result: { ...result } })
+    redirectResponse.redirected = true
+    await assert.rejects(send(apiWith(async () => redirectResponse)),
+      error => error.deliveryOutcome === 'unknown')
+    await assert.rejects(apiWith(async () => response(200, { ok: false, error_code: 0 })).sendDocument('42', document),
+      error => error.deliveryOutcome === 'unknown')
+    const aborted = new AbortController()
+    aborted.abort()
+    let requests = 0
+    await assert.rejects(send(apiWith(async () => { requests += 1; return response(200, { ok: true, result }) }), aborted.signal),
+      error => error instanceof TelegramAbortError)
+    assert.equal(requests, 0)
+  }
+  assert.equal((await apiWith(async () => response(200, { ok: true, result })).sendMessage('42', 'text')).message_id, 91)
+})
+
+test('a file-path document preserves known bytes and rejects changed length without sending', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-doc-bytes-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'stream.txt')
+  const bytes = 'exact file bytes\n'
+  await writeFile(file, bytes)
+  const seen = []
+  const api = createTelegramApi('123456:secretTOKEN', { fetchImpl: async (url, init) => {
+    seen.push(init.body)
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 10, date: 1700000000 } }) }
+  } })
+  await api.sendDocument('42', { filename: 'stream.txt', path: file })
+  assert.equal(seen.length, 1)
+  assert.ok(seen[0].includes(Buffer.from(bytes)))
+  await writeFile(file, `${bytes}extra`)
+  await assert.rejects(api.sendDocument('42', { filename: 'stream.txt', path: file, size: Buffer.byteLength(bytes) }),
+    error => error.message.includes('发生变化'))
+  await assert.rejects(api.sendDocument('42', { filename: 'report.txt', data: Buffer.from('bytes'), size: 4 }),
+    error => error.message.includes('发生变化'))
+  assert.equal(seen.length, 1)
 })

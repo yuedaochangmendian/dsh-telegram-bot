@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -47,6 +47,10 @@ function createTelegramFetch() {
     nextMessageId: 500,
     rejectCommands: false,
     rejectMarkdown: false,
+    documentGate: null,
+    rejectDocuments: false,
+    documentReceipt: true,
+    contentChecks: [],
   }
 
   async function fetchImpl(url, init = {}) {
@@ -154,6 +158,24 @@ function createTelegramFetch() {
       })
     }
     if (method === 'sendDocument') {
+      if (state.rejectDocuments) {
+        return jsonResponse(400, { ok: false, error_code: 400, description: 'Bad Request: test document rejection' })
+      }
+      if (state.documentGate) await state.documentGate
+      const boundary = /^multipart\/form-data; boundary=(.+)$/.exec(init.headers['content-type'])?.[1]
+      const headers = init.body.indexOf(Buffer.from('name="document"'))
+      const media = init.body.indexOf(Buffer.from('\r\n\r\n'), headers) + 4
+      const end = init.body.indexOf(Buffer.from(`\r\n--${boundary}--`), media)
+      const filename = /filename="([^"]*)"/.exec(init.body.subarray(headers, media).toString('utf8'))?.[1]
+      state.contentChecks.push({
+        filename: filename?.replaceAll('_', ' '),
+        bytes: init.body.subarray(media, end).toString('utf8'),
+        chat: init.body.includes(Buffer.from('name="chat_id"\r\n\r\n42\r\n')),
+        signal: init.signal,
+      })
+      if (!state.documentReceipt) {
+        return jsonResponse(200, { ok: true, result: { date: 1700000000, document: { file_name: filename } } })
+      }
       return jsonResponse(200, {
         ok: true,
         result: {
@@ -334,7 +356,7 @@ test('host routes require an authenticated owner and show a safe unconfigured st
     await rm(home, { recursive: true, force: true })
   })
 
-  apply(harness.ctx, { allowedUserIds: [42], pollTimeoutSeconds: 5, proxyUrl: '' })
+  apply(harness.ctx, { allowedUserIds: [42], defaultChatId: '42', pollTimeoutSeconds: 5, proxyUrl: '' })
   await waitFor(async () => {
     const state = await readState(harness.routes)
     return state.ready && state.status === 'not_configured'
@@ -785,7 +807,8 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
     call.method === 'sendMessage' && call.payload.text?.includes('选择工作区')), 'workspace list was not sent')
   let listCall = [...telegram.state.calls].reverse().find(call =>
     call.method === 'sendMessage' && call.payload.text?.includes('选择工作区'))
-  assert.equal(listCall.payload.reply_markup.inline_keyboard[0][0].callback_data, 'ws:ws-a')
+  const workspaceCallback = listCall.payload.reply_markup.inline_keyboard[0][0].callback_data
+  assert.match(workspaceCallback, /^v2:[0-9a-f-]{36}:0$/)
 
   await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN))
   assert.equal(telegram.state.deliver([{
@@ -794,7 +817,7 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
       id: 'callback-workspace',
       from: { id: 42, is_bot: false, first_name: 'Owner' },
       message: { message_id: 20, chat: { id: 42, type: 'private' } },
-      data: 'ws:ws-a',
+      data: workspaceCallback,
     },
   }], TOKEN), true)
 
@@ -804,7 +827,8 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
     && call.payload.callback_query_id === 'callback-workspace'), true)
   listCall = [...telegram.state.calls].reverse().find(call =>
     call.method === 'sendMessage' && call.payload.text?.includes('工作区「Alpha」的对话'))
-  assert.equal(listCall.payload.reply_markup.inline_keyboard[0][0].callback_data, 'ss:s-a')
+  const sessionCallback = listCall.payload.reply_markup.inline_keyboard[0][0].callback_data
+  assert.match(sessionCallback, /^v2:[0-9a-f-]{36}:0$/)
 
   await waitFor(() => [...telegram.state.waiters].some(waiter => waiter.token === TOKEN))
   assert.equal(telegram.state.deliver([{
@@ -813,7 +837,7 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
       id: 'callback-session',
       from: { id: 42, is_bot: false, first_name: 'Owner' },
       message: { message_id: 21, chat: { id: 42, type: 'private' } },
-      data: 'ss:s-a',
+      data: sessionCallback,
     },
   }], TOKEN), true)
 
@@ -852,6 +876,8 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
   assert.equal(dshState.prompts.length, 1)
   assert.equal(dshState.prompts[0].sessionId, 's-a')
   assert.deepEqual(dshState.prompts[0].content, [{ type: 'text', text: 'continue host task' }])
+  telegram.state.documentReceipt = false
+  const attemptsBefore = telegram.state.calls.filter(call => call.method === 'sendDocument').length
   await waitFor(() => telegram.state.calls.some(call =>
     call.token === TOKEN && call.method === 'sendDocument'), 'presented file was not uploaded to Telegram')
   const documentCall = telegram.state.calls.find(call =>
@@ -862,10 +888,13 @@ test('polling dispatches workspace buttons, binds a session, and relays a host p
   assert.match(multipart, /name="caption"\r\n\r\n交付文件说明\r\n/)
   assert.match(multipart, /name="document"; filename="交付文件\.txt"\r\n/)
   assert.match(multipart, /delivered file contents/)
-  await waitFor(async () => {
-    const state = await readState(harness.routes)
-    return state.messages.some(message => message.direction === 'out' && message.text.includes('📎 交付文件.txt'))
-  }, 'uploaded document was not recorded in local Telegram history')
+  await waitFor(() => telegram.state.calls.some(call => call.method === 'sendMessage'
+    && call.payload.text?.includes('文件发送结果未确认')))
+  await wait(50)
+  assert.equal(telegram.state.calls.filter(call => call.method === 'sendDocument').length, attemptsBefore + 1)
+  const state = await readState(harness.routes)
+  assert.equal(state.messages.some(message => message.direction === 'out' && message.text.includes('📎 交付文件.txt')), false)
+  assert.equal(state.bridge.active, false)
   await waitFor(async () => {
     const raw = await readFile(path.join(home, 'telegram-bot', 'state.json'), 'utf8').catch(() => '')
     return raw.includes('"s-a"')

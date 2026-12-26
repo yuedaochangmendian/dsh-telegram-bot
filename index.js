@@ -711,7 +711,17 @@ export function apply(ctx, config = {}) {
     }
     const filename = file.filename.slice(0, 160)
     const api = await telegramApi(token)
+    if (signal?.aborted) {
+      const error = new TelegramAbortError()
+      error.deliveryOutcome = 'not_sent'
+      throw error
+    }
     const sent = await api.sendDocument(chat, hasData ? { filename, data } : { filename, path: file.path }, caption, signal)
+    if (!Number.isSafeInteger(Number(sent?.message_id)) || Number(sent?.message_id) <= 0) {
+      // Calculate a fresh receipt at this final boundary as well, when a
+      // different TelegramApi implementation is injected into the host.
+      throw new HttpError(502, 'Telegram 未确认文档回执，请先核对是否已收到。', 'file_delivery_unconfirmed')
+    }
     const record = caption ? `📎 ${filename}\n${caption}` : `📎 ${filename}`
     messages.push(makeOutgoingMessage(sent, record))
     if (messages.length > MAX_MESSAGES) messages.splice(0, messages.length - MAX_MESSAGES)
@@ -796,6 +806,11 @@ export function apply(ctx, config = {}) {
           if (error instanceof TelegramApiError) {
             const status = routePath === '/token' ? 400 : 502
             sendJson(res, status, { ok: false, error: error.message, code: telegramErrorCode(error) })
+            return
+          }
+          if (error?.deliveryOutcome === 'unknown' && method === 'POST') {
+            // Direct side-panel sends do not retry after an ambiguous write.
+            sendJson(res, 502, { ok: false, error: '发送结果未确认，请先在 Telegram 核对。', code: 'delivery_unconfirmed' })
             return
           }
           log('warn', `API ${routePath} 处理失败（${error?.name ?? 'unknown'}）`)
